@@ -1,79 +1,76 @@
 # YOPO Warden (`yopo-warden`)
 
-**An Antigravity-native evolution of [YOPO (You Only Prompt Once)](https://github.com/Es1lama/YOPO-You-Only-Prompt-Once)**: a three-layer isolated multi-agent plugin that lets Google Antigravity spawn **file-isolated Codex Warden subagents** backed by `codex app-server --stdio`, deterministic engineering gates, and parent-controlled dynamic ACL toggling.
+**An Antigravity-native, hardened evolution of [YOPO (You Only Prompt Once)](https://github.com/Es1lama/YOPO-You-Only-Prompt-Once)**: a zero-dependency three-layer isolation plugin that lets Google Antigravity spawn **file-isolated Codex Warden subagents** backed by `codex app-server --stdio`, parent-authored async engineering gates, and zero-trust parent-controlled ACL toggling.
 
 ---
 
-## Why This Exists (Solving the 3 Core Pain Points)
+## Architecture & Zero-Trust Guarantees
 
-| Pain Point | How `yopo-warden` Solves It |
-| :--- | :--- |
-| **1. Stability & Blind Exit-Code Reviews** | Uses persistent `codex app-server --stdio` JSON-RPC 2.0 + idle stall watchdog + deterministic verification gates (git scope boundary, line-count limits, trash-filename ban, Go `mod_*` zero-cross-import check, custom `go test`/`lint` commands) fed back as compact JSON — objective verification without reading source code. |
-| **2. Codex Going Off-Track / Retraction Essays** | Enforces YOPO's serial **Todo Wall** (1 item per dispatch), automatic **Failure-Mode Detector** (lazy stop, retraction essays, GUI tool abuse, out-of-scope edits), real-time **mid-turn `turn/steer`**, and `Stop`-hook anti-early-stop loop. |
-| **3. Parent Agent Context Pollution** | Introduces **Layer 2 (`codex-warden`)** as a disposable Antigravity subagent **pollution firewall**: it absorbs all raw Codex chatter while staying hard-isolated from project source code, and reports ONLY a sanitized `yopo-warden.delivery-report.v1` schema back to the clean Parent Agent. |
-
----
-
-## Three-Layer Architecture & Zero-Trust Hard Isolation
-
-1. **Layer 1 — Parent Agent (Clean Context)**
-   - Full workspace access; spawns ordinary Gemini/Antigravity subagents as usual.
-   - Spawns `codex-warden` subagents with `EnableWriteTools=false`, `EnableMCPTools=true`.
-   - **Exclusive ACL authority**: only the Parent Agent (or human) can run `bin/yopo-acl.mjs` via shell (`run_command`).
+1. **Layer 1 — Parent Agent (Clean Context & Exclusive Control Plane)**
+   - Full workspace access; spawns ordinary Gemini/Antigravity subagents without interference.
+   - Authors immutable task contracts (including shell `gateCommands`, `allowedDirs`, and git baseline) via `bin/yopo-task.mjs create`.
+   - Holds exclusive authority to toggle any warden's scoped read-only ACL via `bin/yopo-acl.mjs grant|lock|remove` and waive gates via `bin/yopo-task.mjs waive`.
 2. **Layer 2 — `codex-warden` Subagent (Pollution Firewall)**
-   - Auto-tagged `[YOPO_WARDEN_SESSION]` by `PreToolUse(invoke_subagent)` overwrite + identified via step 0 of `transcriptPath`.
-   - **Hard-blocked (`decision: "deny"`)** on all file-read/search/write/shell tools by default (`ISOLATED`).
-   - Can only talk to Codex via `yopo-warden` MCP tools (which intentionally contain **zero** ACL mutation tools).
-   - If the Parent Agent explicitly grants temporary scoped read access (`yopo-acl grant <convId> --paths "backend/internal/mod_finance/**" --ttl 10m`), `PreToolUse` allows read-only tools strictly within those paths until TTL expiry or `yopo-acl lock`.
-3. **Layer 3 — Local Codex Execution Engine**
-   - Supports **named persistent `CODEX_HOME` profiles** (each with isolated auth/SQLite/session state for zero-lock parallel modules) AND **named OpenAI Responses API profiles** (official API or local gateway).
+   - Auto-stamped `[YOPO_WARDEN_SESSION]` by `PreToolUse(invoke_subagent)` strictly when `TypeName` matches `codex-warden` / `yopo-warden` (anchored detection; never misclassifies ordinary subagents).
+   - Enforced by a **strict `PreToolUse` allowlist**: only `yopo-warden` MCP tools and `send_message`/`update_focus`/`update_steps` are permitted by default; all file-read/search, write/shell, other MCP servers (`call_mcp_tool`), and subagent/workflow tools are hard-denied.
+   - `Stop` hook auto-binds to the warden's task and blocks premature stops while Todos remain unfinished.
+   - Absorbs Codex noise (with >15-line code blocks redacted) and emits ONLY a bounded, sanitized `yopo-warden.delivery-report.v1` report to Layer 1.
+3. **Layer 3 — Local Codex Execution Engine (`codex app-server --stdio`)**
+   - Supports **multiple persistent local `CODEX_HOME` profiles** (isolated SQLite/auth per parallel module) AND **OpenAI Responses API profiles** (official API or local gateway).
+   - Runs async deterministic gates (`scope_boundary` including `git commit` + rename + symlink-escape detection, charter line/filename/Go cross-import checks, and parent-authored test commands).
 
 ---
 
 ## Quick Start
 
-### 1. Validate & Install into Antigravity
+### 1. Validate & Install
 
 ```bash
-# Validate plugin structure
-agy plugin validate --strict /Users/zz/.gemini/antigravity/scratch/yopo-warden
-
-# Install via agy CLI
-agy plugin install /Users/zz/.gemini/antigravity/scratch/yopo-warden
+agy plugin validate --strict .
+agy plugin install .
 ```
 
 ### 2. Configure Codex Profiles (Local Persistent Homes and/or API)
 
 ```bash
-# Check default ~/.codex profile health
-node bin/yopo-profiles.mjs doctor
+PLUGIN_DIR=~/.gemini/config/plugins/yopo-warden
 
-# Register dedicated persistent local CODEX_HOME profiles (login once per profile)
+# Health-check default ~/.codex profile
+node "$PLUGIN_DIR/bin/yopo-profiles.mjs" doctor
+
+# Register dedicated persistent local CODEX_HOME profiles (login once per slot)
 # CODEX_HOME=~/.codex-profiles/slot-1 codex login
-node bin/yopo-profiles.mjs add-home slot-1 --dir ~/.codex-profiles/slot-1 --desc "Module M1/M2"
-node bin/yopo-profiles.mjs add-home slot-2 --dir ~/.codex-profiles/slot-2 --desc "Module M3/M4"
+node "$PLUGIN_DIR/bin/yopo-profiles.mjs" add-home slot-1 \
+  --dir ~/.codex-profiles/slot-1 --model gpt-6.1-sol --desc "Module M1/M2"
 
-# Or register an API profile (official OpenAI or local Responses API gateway)
-node bin/yopo-profiles.mjs add-api api-main \
+# Or register a Responses API profile (prefers --api-key-env over inline --api-key)
+node "$PLUGIN_DIR/bin/yopo-profiles.mjs" add-api api-main \
   --base-url https://api.openai.com/v1 \
   --api-key-env OPENAI_API_KEY \
   --model gpt-6.2-sol
 ```
 
-### 3. Parent-Controlled Dynamic Isolation Toggle (`yopo-acl`)
+### 3. Author a Task & Control Warden ACL (Parent / Human Only)
 
 ```bash
-# Inspect all active warden subagents and their effective mode
-node bin/yopo-acl.mjs status
+# Author immutable task contract with trusted shell gate commands
+node "$PLUGIN_DIR/bin/yopo-task.mjs" create \
+  --id "m4-ledger" \
+  --goal "Implement double-entry ledger" \
+  --cwd "/path/to/repo" \
+  --profile "slot-1" \
+  --allowed "backend/internal/mod_finance/**" \
+  --gate "go test ./internal/mod_finance/..." \
+  --todo "Implement ledger posting" \
+  --todo "Add unit tests"
 
-# Temporarily grant path-scoped read-only access (auto-expires)
-node bin/yopo-acl.mjs grant <wardenConversationId> --paths "backend/internal/mod_finance/**" --ttl 10m
-
-# Immediately re-lock back to ISOLATED
-node bin/yopo-acl.mjs lock <wardenConversationId>
+# Dynamically toggle scoped read-only access for a specific warden subagent
+node "$PLUGIN_DIR/bin/yopo-acl.mjs" grant <wardenConvId> --paths "backend/internal/mod_finance/**" --ttl 10m
+node "$PLUGIN_DIR/bin/yopo-acl.mjs" lock  <wardenConvId>
+node "$PLUGIN_DIR/bin/yopo-acl.mjs" status
 ```
 
-### 4. Run Automated Tests
+### 4. Run Automated Regression Suite
 
 ```bash
 npm test

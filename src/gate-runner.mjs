@@ -1,50 +1,229 @@
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
-import { matchesAllowedPath } from "./paths.mjs";
+import crypto from "node:crypto";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { matchesAllowedPath, resolveSafePath } from "./paths.mjs";
+
+const execFileAsync = promisify(execFile);
 
 const TRASH_FILE_RE =
   /(?:^|\/)(?:utils|helpers|common|misc|shared_helpers)\.(?:go|ts|tsx|js|jsx|mjs)$|(?:_part\d+|_ext)\.(?:go|ts|tsx|js|jsx|mjs)$/i;
 
-function getGitChangedFiles(cwd) {
+function hashFileSync(filePath) {
   try {
-    const out = execFileSync("git", ["status", "--porcelain", "-uall"], {
-      cwd,
-      encoding: "utf8",
-      timeout: 10_000,
-    });
-    const files = [];
-    for (const line of out.split("\n")) {
-      if (!line.trim()) continue;
-      let filePart = line.slice(3).trim();
-      if (filePart.includes(" -> ")) {
-        filePart = filePart.split(" -> ").pop().trim();
-      }
-      filePart = filePart.replace(/^"|"$/g, "");
-      if (filePart) files.push(filePart);
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink()) {
+      return `symlink:${fs.readlinkSync(filePath)}`;
     }
-    return { isGitRepo: true, files: [...new Set(files)] };
+    if (!stat.isFile()) return null;
+    if (stat.size > 4 * 1024 * 1024) return `size:${stat.size}:${stat.mtimeMs}`;
+    return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
   } catch {
-    return { isGitRepo: false, files: [] };
+    return null;
   }
 }
 
-function countLines(filePath) {
+async function runGit(args, cwd, timeoutMs = 15_000) {
+  return await execFileAsync("git", ["-c", "core.quotePath=false", ...args], {
+    cwd,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+}
+
+/**
+ * Parses `git status --porcelain=v1 -z -uall` output into structured entries.
+ * Preserves XY status codes and BOTH old and new paths on renames/copies (`R` / `C`).
+ */
+export function parseGitPorcelainZ(raw) {
+  const entries = [];
+  if (!raw) return entries;
+  const tokens = raw.split("\0");
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok || tok.length < 4) continue;
+    const x = tok[0];
+    const y = tok[1];
+    const filePath = tok.slice(3);
+    const isRenameOrCopy = x === "R" || x === "C" || y === "R" || y === "C";
+    let origPath = null;
+    if (isRenameOrCopy && i + 1 < tokens.length) {
+      origPath = tokens[++i] || null;
+    }
+    entries.push({
+      xy: `${x}${y}`,
+      deleted: (x === "D" || y === "D") && x !== "A" && y !== "A",
+      path: filePath,
+      origPath,
+    });
+  }
+  return entries;
+}
+
+/**
+ * Captures repository root, current HEAD commit, and hashes of pre-existing dirty files
+ * so gates can detect `git commit` evasion without blaming Codex for pre-existing dirty files.
+ */
+export async function captureGitBaseline(cwd) {
+  const resolvedCwd = path.resolve(cwd);
+  let repoRoot = null;
   try {
-    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) return 0;
+    const { stdout } = await runGit(["rev-parse", "--show-toplevel"], resolvedCwd);
+    repoRoot = stdout.trim();
+  } catch (err) {
+    const msg = String(err?.stderr || err?.message || "");
+    if (/not a git repository/i.test(msg)) {
+      return { isGitRepo: false, repoRoot: null, baseHead: null, dirtyHashes: {} };
+    }
+    return { isGitRepo: false, gitError: msg.slice(0, 300), repoRoot: null, baseHead: null, dirtyHashes: {} };
+  }
+
+  let baseHead = null;
+  try {
+    const { stdout } = await runGit(["rev-parse", "HEAD"], repoRoot);
+    baseHead = stdout.trim() || null;
+  } catch {
+    baseHead = null; // unborn repo without commits yet
+  }
+
+  const dirtyHashes = {};
+  try {
+    const { stdout } = await runGit(["status", "--porcelain=v1", "-z", "-uall"], repoRoot);
+    for (const e of parseGitPorcelainZ(stdout)) {
+      dirtyHashes[e.path] = hashFileSync(path.join(repoRoot, e.path));
+      if (e.origPath) dirtyHashes[e.origPath] = hashFileSync(path.join(repoRoot, e.origPath));
+    }
+  } catch {
+    // Best effort
+  }
+
+  return { isGitRepo: true, repoRoot, baseHead, dirtyHashes };
+}
+
+/**
+ * Collects changed files (working tree + committed since `baseHead`), filtering out
+ * pre-existing dirty files whose content hash hasn't changed since task creation.
+ */
+export async function inspectGitChanges(cwd, gitBaseline = null) {
+  const resolvedCwd = path.resolve(cwd);
+  let repoRoot = null;
+  try {
+    const { stdout } = await runGit(["rev-parse", "--show-toplevel"], resolvedCwd);
+    repoRoot = stdout.trim();
+  } catch (err) {
+    const msg = String(err?.stderr || err?.message || "");
+    if (/not a git repository/i.test(msg)) {
+      return { isGitRepo: false, gitError: null, repoRoot: null, scopePaths: [], activePaths: [] };
+    }
+    return {
+      isGitRepo: true,
+      gitError: `git rev-parse failed: ${msg.slice(0, 300)}`,
+      repoRoot: null,
+      scopePaths: [],
+      activePaths: [],
+    };
+  }
+
+  const baselineHashes = gitBaseline?.dirtyHashes || {};
+  const scopeSet = new Set(); // all touched paths including deleted & rename sources
+  const activeSet = new Set(); // existing non-deleted paths to inspect for charter checks
+
+  // 1. Working tree & untracked files
+  try {
+    const { stdout } = await runGit(["status", "--porcelain=v1", "-z", "-uall"], repoRoot);
+    for (const e of parseGitPorcelainZ(stdout)) {
+      const currentHash = hashFileSync(path.join(repoRoot, e.path));
+      const unchangedBaseline =
+        Object.prototype.hasOwnProperty.call(baselineHashes, e.path) &&
+        baselineHashes[e.path] === currentHash &&
+        !e.origPath;
+      if (unchangedBaseline) continue;
+
+      scopeSet.add(e.path);
+      if (e.origPath) scopeSet.add(e.origPath);
+      if (!e.deleted && fs.existsSync(path.join(repoRoot, e.path))) {
+        activeSet.add(e.path);
+      }
+    }
+  } catch (err) {
+    return {
+      isGitRepo: true,
+      gitError: `git status failed: ${String(err?.stderr || err?.message || "").slice(0, 300)}`,
+      repoRoot,
+      scopePaths: [],
+      activePaths: [],
+    };
+  }
+
+  // 2. Catch any `git commit` performed by Codex since task creation (`baseHead..HEAD`)
+  if (gitBaseline?.baseHead) {
+    try {
+      const { stdout: headNow } = await runGit(["rev-parse", "HEAD"], repoRoot);
+      if (headNow.trim() && headNow.trim() !== gitBaseline.baseHead) {
+        const { stdout } = await runGit(
+          ["diff", "--name-status", "-z", gitBaseline.baseHead, "HEAD"],
+          repoRoot
+        );
+        const toks = stdout.split("\0");
+        for (let i = 0; i < toks.length; i++) {
+          const st = toks[i];
+          if (!st) continue;
+          const p1 = toks[++i];
+          if (!p1) break;
+          scopeSet.add(p1);
+          if (st.startsWith("R") || st.startsWith("C")) {
+            const p2 = toks[++i];
+            if (p2) {
+              scopeSet.add(p2);
+              if (fs.existsSync(path.join(repoRoot, p2))) activeSet.add(p2);
+            }
+          } else if (!st.startsWith("D") && fs.existsSync(path.join(repoRoot, p1))) {
+            activeSet.add(p1);
+          }
+        }
+      }
+    } catch (err) {
+      return {
+        isGitRepo: true,
+        gitError: `Fail-closed: unable to diff baseHead '${gitBaseline.baseHead}' against HEAD (${String(err?.stderr || err?.message || "").slice(0, 200)})`,
+        repoRoot,
+        scopePaths: [],
+        activePaths: [],
+      };
+    }
+  }
+
+  return {
+    isGitRepo: true,
+    gitError: null,
+    repoRoot,
+    scopePaths: [...scopeSet].sort(),
+    activePaths: [...activeSet].sort(),
+  };
+}
+
+export function countLines(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return 0;
+    const stat = fs.lstatSync(filePath);
+    if (stat.isDirectory() || stat.isSymbolicLink()) return 0;
     const content = fs.readFileSync(filePath, "utf8");
     if (!content) return 0;
-    return content.split("\n").length;
+    const trimmed = content.endsWith("\n") ? content.slice(0, -1) : content;
+    if (!trimmed) return 0;
+    return trimmed.split("\n").length;
   } catch {
     return 0;
   }
 }
 
-function checkGoCrossModuleImports(cwd, relPath) {
+function checkGoCrossModuleImports(repoRoot, relPath) {
   const m = relPath.replace(/\\/g, "/").match(/internal\/(mod_[a-zA-Z0-9_]+)\//);
   if (!m || !relPath.endsWith(".go")) return [];
   const ownMod = m[1];
-  const fullPath = path.join(cwd, relPath);
+  const fullPath = path.join(repoRoot, relPath);
   if (!fs.existsSync(fullPath)) return [];
   const src = fs.readFileSync(fullPath, "utf8");
   const violations = [];
@@ -61,56 +240,169 @@ function checkGoCrossModuleImports(cwd, relPath) {
 function sanitizeOutputSnippet(text, maxChars = 600) {
   const cleaned = String(text || "")
     .replace(/\x1b\[[0-9;]*m/g, "")
-    .replace(/(sk-[a-zA-Z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})/g, "[REDACTED_KEY]")
+    .replace(/(sk-[a-zA-Z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|ghp_[a-zA-Z0-9]{20,})/g, "[REDACTED_KEY]")
     .trim();
   if (cleaned.length <= maxChars) return cleaned;
   return cleaned.slice(-maxChars);
 }
 
+function runCommandAsync(cmd, cwd, timeoutMs) {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    const child = spawn(cmd, {
+      cwd,
+      shell: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const outChunks = [];
+    const errChunks = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    const MAX_CAPTURE = 512 * 1024;
+    let timedOut = false;
+
+    child.stdout.on("data", (d) => {
+      if (outBytes < MAX_CAPTURE) {
+        outChunks.push(d);
+        outBytes += d.length;
+      }
+    });
+    child.stderr.on("data", (d) => {
+      if (errBytes < MAX_CAPTURE) {
+        errChunks.push(d);
+        errBytes += d.length;
+      }
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }, 2000).unref();
+    }, timeoutMs);
+
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({
+        exitCode: -1,
+        durationMs: Date.now() - t0,
+        stdout: "",
+        stderr: err.message,
+        timedOut,
+      });
+    });
+
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({
+        exitCode: timedOut ? -1 : code ?? -1,
+        durationMs: Date.now() - t0,
+        stdout: Buffer.concat(outChunks).toString("utf8"),
+        stderr: Buffer.concat(errChunks).toString("utf8"),
+        timedOut,
+      });
+    });
+  });
+}
+
 /**
- * Runs deterministic engineering verification gates in `cwd` and returns a compact,
- * source-code-free JSON report so the file-isolated Warden can objectively verify work
- * without ever reading source code.
+ * Runs deterministic engineering verification gates ASYNCHRONOUSLY in `cwd` and returns
+ * a compact, source-code-free JSON report so the file-isolated Warden can objectively verify
+ * Codex output without blocking the shared MCP event loop or reading raw source code.
  */
-export function runDeterministicGates({
+export async function runDeterministicGates({
   cwd,
   allowedDirs = [],
   gateCommands = [],
   enableCharterChecks = true,
+  gitBaseline = null,
   commandTimeoutMs = 120_000,
 }) {
   const resolvedCwd = path.resolve(cwd);
   const checks = [];
-  const git = getGitChangedFiles(resolvedCwd);
-  const changedFiles = git.files;
+  const git = await inspectGitChanges(resolvedCwd, gitBaseline);
+  const repoRoot = git.repoRoot || resolvedCwd;
+  const changedFiles = git.scopePaths;
+  const activeFiles = git.activePaths;
   let outOfScopeFiles = [];
 
-  // 1. Directory Scope Boundary Check (目录囚禁)
+  // 1. Directory Scope Boundary Check (目录囚禁 — fail closed on git errors / non-git with allowedDirs)
   if (allowedDirs.length > 0) {
-    if (!git.isGitRepo) {
+    if (git.gitError) {
       checks.push({
         name: "scope_boundary",
-        ok: true,
-        detail: "Skipped (workspace is not a git repository)",
+        ok: false,
+        detail: `Fail-closed: ${git.gitError}`,
+      });
+    } else if (!git.isGitRepo) {
+      checks.push({
+        name: "scope_boundary",
+        ok: false,
+        detail: "Fail-closed: allowedDirs is configured but workspace is not a git repository.",
       });
     } else {
-      outOfScopeFiles = changedFiles.filter(
-        (rel) => !matchesAllowedPath(path.join(resolvedCwd, rel), allowedDirs, [resolvedCwd])
-      );
+      const roots = [resolvedCwd];
+      if (repoRoot && repoRoot !== resolvedCwd) roots.push(repoRoot);
+
+      const symlinkEscapes = [];
+      for (const rel of changedFiles) {
+        const abs = path.join(repoRoot, rel);
+        let isEscapingSymlink = false;
+        try {
+          if (fs.lstatSync(abs).isSymbolicLink()) {
+            const realTarget = resolveSafePath(abs);
+            if (!matchesAllowedPath(realTarget, allowedDirs, roots, resolvedCwd)) {
+              symlinkEscapes.push(`${rel} -> ${realTarget}`);
+              isEscapingSymlink = true;
+            }
+          }
+        } catch {
+          // deleted or unreadable
+        }
+        if (isEscapingSymlink) continue;
+        if (!matchesAllowedPath(abs, allowedDirs, roots, resolvedCwd)) {
+          outOfScopeFiles.push(rel);
+        }
+      }
+
       checks.push({
         name: "scope_boundary",
-        ok: outOfScopeFiles.length === 0,
+        ok: outOfScopeFiles.length === 0 && symlinkEscapes.length === 0,
         detail:
-          outOfScopeFiles.length === 0
+          outOfScopeFiles.length === 0 && symlinkEscapes.length === 0
             ? `All ${changedFiles.length} changed file(s) strictly inside allowedDirs`
-            : `OUT OF SCOPE edits detected: ${outOfScopeFiles.join(", ")}`,
+            : [
+                outOfScopeFiles.length > 0
+                  ? `OUT OF SCOPE edits: ${outOfScopeFiles.join(", ")}`
+                  : null,
+                symlinkEscapes.length > 0
+                  ? `SYMLINK ESCAPES: ${symlinkEscapes.join(", ")}`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(" | "),
       });
     }
+  } else if (git.gitError) {
+    checks.push({
+      name: "git_inspection",
+      ok: false,
+      detail: git.gitError,
+    });
   }
 
-  // 2. Charter static checks (anti-bloat line limits, anti-trash filenames, Go mod_* zero cross-import)
-  if (enableCharterChecks && changedFiles.length > 0) {
-    const trashHits = changedFiles.filter((f) => TRASH_FILE_RE.test(f));
+  // 2. Charter static checks (only on active non-deleted files)
+  if (enableCharterChecks && activeFiles.length > 0) {
+    const trashHits = activeFiles.filter((f) => TRASH_FILE_RE.test(f));
     checks.push({
       name: "charter_no_trash_filenames",
       ok: trashHits.length === 0,
@@ -124,8 +416,8 @@ export function runDeterministicGates({
     const lineWarnings = [];
     const crossImports = [];
 
-    for (const rel of changedFiles) {
-      const full = path.join(resolvedCwd, rel);
+    for (const rel of activeFiles) {
+      const full = path.join(repoRoot, rel);
       const lines = countLines(full);
       if (rel.endsWith(".go") && !rel.endsWith("_test.go")) {
         if (lines > 500) lineViolations.push(`${rel}:${lines}L(>500)`);
@@ -134,7 +426,7 @@ export function runDeterministicGates({
         if (lines > 380) lineViolations.push(`${rel}:${lines}L(>380)`);
         else if (lines > 250) lineWarnings.push(`${rel}:${lines}L(>250)`);
       }
-      crossImports.push(...checkGoCrossModuleImports(resolvedCwd, rel));
+      crossImports.push(...checkGoCrossModuleImports(repoRoot, rel));
     }
 
     checks.push({
@@ -148,7 +440,7 @@ export function runDeterministicGates({
           : `Hard line limit exceeded: ${lineViolations.join(", ")}`,
     });
 
-    if (changedFiles.some((f) => f.endsWith(".go"))) {
+    if (activeFiles.some((f) => f.endsWith(".go"))) {
       checks.push({
         name: "charter_go_zero_cross_import",
         ok: crossImports.length === 0,
@@ -160,31 +452,27 @@ export function runDeterministicGates({
     }
   }
 
-  // 3. Custom deterministic verification commands (unit tests, linters, builds)
+  // 3. Parent-authored deterministic verification commands (async!)
   for (let i = 0; i < gateCommands.length; i++) {
     const cmd = String(gateCommands[i]).trim();
     if (!cmd) continue;
-    const t0 = Date.now();
-    const res = spawnSync(cmd, {
-      cwd: resolvedCwd,
-      shell: true,
-      encoding: "utf8",
-      timeout: commandTimeoutMs,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    const durationMs = Date.now() - t0;
-    const ok = res.status === 0 && !res.error;
+    const res = await runCommandAsync(cmd, resolvedCwd, commandTimeoutMs);
+    const ok = res.exitCode === 0 && !res.timedOut;
     const tail = sanitizeOutputSnippet(
-      ok ? res.stdout : `${res.stderr || ""}\n${res.stdout || ""}\n${res.error?.message || ""}`,
+      res.timedOut
+        ? `Timed out after ${commandTimeoutMs}ms`
+        : ok
+        ? res.stdout
+        : `${res.stderr || ""}\n${res.stdout || ""}`,
       600
     );
     checks.push({
       name: `gate_cmd_${i + 1}`,
       command: cmd,
       ok,
-      exitCode: res.status ?? -1,
-      durationMs,
-      detail: ok ? `PASS (${durationMs}ms)` : `FAIL (exit=${res.status ?? -1}, ${durationMs}ms): ${tail}`,
+      exitCode: res.exitCode,
+      durationMs: res.durationMs,
+      detail: ok ? `PASS (${res.durationMs}ms)` : `FAIL (exit=${res.exitCode}, ${res.durationMs}ms): ${tail}`,
     });
   }
 
@@ -197,6 +485,7 @@ export function runDeterministicGates({
   return {
     ts: new Date().toISOString(),
     cwd: resolvedCwd,
+    repoRoot,
     isGitRepo: git.isGitRepo,
     changedFiles,
     outOfScopeFiles,

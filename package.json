@@ -1,15 +1,16 @@
 {
   "name": "yopo-warden",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "private": true,
-  "description": "Improved YOPO three-layer isolated Codex Warden plugin for Google Antigravity",
+  "description": "Hardened three-layer isolated Codex Warden plugin for Google Antigravity",
   "engines": {
     "node": ">=22.0.0"
   },
   "scripts": {
     "test": "node --test tests/unit.test.mjs tests/hook-e2e.test.mjs tests/mcp-e2e.test.mjs",
     "acl": "node bin/yopo-acl.mjs",
+    "task": "node bin/yopo-task.mjs",
     "profiles": "node bin/yopo-profiles.mjs"
   }
 }

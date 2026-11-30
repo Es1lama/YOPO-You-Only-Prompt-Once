@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
- * Mock `codex app-server --stdio` for deterministic MCP E2E testing.
+ * Realistic Mock `codex app-server --stdio` (matches Codex CLI 0.163.0 v2 protocol).
  *
  * Behavior:
- * - Attempt 1 on a thread: requests an out-of-scope fileChange approval (expects decline),
- *   writes a broken file inside workspace, and emits a Chinese "retraction essay".
- * - Attempt 2 on a thread: waits briefly so `turn/steer` can arrive, writes valid file,
- *   and completes cleanly.
+ * - Turn 1: emits v2 `item/started` with fileChange paths + `item/fileChange/requestApproval`
+ *   using exact v2 `{ threadId, turnId, itemId }` (no fake `changes`), writes buggy code,
+ *   and returns a retraction essay.
+ * - Turn 2: stays silent until `turn/steer` arrives (testing stall watchdog + steer recovery!),
+ *   then writes passing code and completes cleanly.
  */
 
 import fs from "node:fs";
@@ -19,6 +20,7 @@ let turnCounter = 0;
 let reqId = 1000;
 const threads = new Map();
 const pendingServerReqs = new Map();
+const waitingSteerResolvers = new Map();
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
@@ -37,7 +39,6 @@ rl.on("line", async (line) => {
   if (!trimmed) return;
   const msg = JSON.parse(trimmed);
 
-  // Reply to our ServerRequest
   if (msg.id !== undefined && !msg.method && pendingServerReqs.has(msg.id)) {
     const resolve = pendingServerReqs.get(msg.id);
     pendingServerReqs.delete(msg.id);
@@ -45,13 +46,22 @@ rl.on("line", async (line) => {
     return;
   }
 
-  if (msg.id === undefined) return; // notification
+  if (msg.id === undefined) return;
 
   if (msg.method === "initialize") {
     send({
       jsonrpc: "2.0",
       id: msg.id,
       result: { userAgent: "mock-codex/0.163.0", codexHome: process.env.CODEX_HOME || "/tmp/mock" },
+    });
+    return;
+  }
+
+  if (msg.method === "model/list") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { data: [{ id: "mock-sol", displayName: "Mock Sol", defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }] }] },
     });
     return;
   }
@@ -64,9 +74,15 @@ rl.on("line", async (line) => {
   }
 
   if (msg.method === "turn/steer") {
-    const t = threads.get(msg.params?.threadId);
+    const threadId = msg.params?.threadId;
+    const t = threads.get(threadId);
     if (t) t.steered.push(msg.params?.input?.[0]?.text || "");
     send({ jsonrpc: "2.0", id: msg.id, result: { turnId: msg.params?.expectedTurnId } });
+    const resume = waitingSteerResolvers.get(threadId);
+    if (resume) {
+      waitingSteerResolvers.delete(threadId);
+      resume();
+    }
     return;
   }
 
@@ -84,13 +100,27 @@ rl.on("line", async (line) => {
     send({ jsonrpc: "2.0", method: "turn/started", params: { threadId, turn: { id: turnId } } });
 
     if (t.turns === 1) {
-      // Simulate out-of-scope approval attempt -> should be declined by CodexProfileConnection
+      // Realistic Codex 0.163.0 v2 flow: item/started carries fileChange paths, requestApproval carries itemId
+      const badItemId = `item_bad_${turnId}`;
+      send({
+        jsonrpc: "2.0",
+        method: "item/started",
+        params: {
+          threadId,
+          turnId,
+          item: {
+            id: badItemId,
+            type: "fileChange",
+            changes: [{ path: path.join(t.cwd, "mod_other/hack.js"), kind: { type: "create" } }],
+          },
+        },
+      });
       const approval = await askClient("item/fileChange/requestApproval", {
         threadId,
         turnId,
-        changes: [{ path: path.join(t.cwd, "mod_other/hack.js") }],
+        itemId: badItemId,
       });
-      // Write failing code in mod_finance
+
       fs.mkdirSync(path.join(t.cwd, "mod_finance"), { recursive: true });
       fs.writeFileSync(path.join(t.cwd, "mod_finance/calc.mjs"), "export const add = (a, b) => a - b;\n");
       send({
@@ -100,6 +130,7 @@ rl.on("line", async (line) => {
           threadId,
           turnId,
           item: {
+            id: "item_ok_1",
             type: "fileChange",
             changes: [{ path: path.join(t.cwd, "mod_finance/calc.mjs"), kind: "edit" }],
           },
@@ -112,15 +143,20 @@ rl.on("line", async (line) => {
           threadId,
           turnId,
           item: {
+            id: "msg_1",
             type: "agentMessage",
             text: `你说的对，之前我全部撤回（approval=${approval?.decision}）。`,
           },
         },
       });
-      send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+      send({
+        jsonrpc: "2.0",
+        method: "turn/completed",
+        params: { threadId, turn: { id: turnId, status: "completed" } },
+      });
     } else {
-      // Turn 2: brief delay so mid-turn steer can be exercised, then write passing code
-      setTimeout(() => {
+      // Turn 2: wait for steer (proves stall snapshot does NOT deadlock subsequent steer + wait!)
+      const finishTurn2 = () => {
         fs.mkdirSync(path.join(t.cwd, "mod_finance"), { recursive: true });
         fs.writeFileSync(path.join(t.cwd, "mod_finance/calc.mjs"), "export const add = (a, b) => a + b;\n");
         send({
@@ -130,6 +166,7 @@ rl.on("line", async (line) => {
             threadId,
             turnId,
             item: {
+              id: "item_ok_2",
               type: "fileChange",
               changes: [{ path: path.join(t.cwd, "mod_finance/calc.mjs"), kind: "edit" }],
             },
@@ -142,6 +179,7 @@ rl.on("line", async (line) => {
             threadId,
             turnId,
             item: {
+              id: "msg_2",
               type: "agentMessage",
               text: `Fixed calc.mjs cleanly. Steered count=${t.steered.length}.`,
             },
@@ -152,7 +190,9 @@ rl.on("line", async (line) => {
           method: "turn/completed",
           params: { threadId, turn: { id: turnId, status: "completed" } },
         });
-      }, 250);
+      };
+
+      waitingSteerResolvers.set(threadId, () => setTimeout(finishTurn2, 80));
     }
     return;
   }

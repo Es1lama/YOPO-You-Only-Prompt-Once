@@ -1,7 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { getStateDir, ensureDir, readJsonSafe, writeJsonAtomic } from "./paths.mjs";
+import {
+  assertSafeId,
+  getStateDir,
+  ensureDir,
+  readJsonSafe,
+  writeFileAtomic,
+  writeJsonAtomic,
+} from "./paths.mjs";
 
 export function getProfilesPath() {
   return path.join(getStateDir(), "profiles.json");
@@ -24,6 +31,11 @@ function loadStore() {
 
 function saveStore(store) {
   writeJsonAtomic(getProfilesPath(), store, 0o600);
+}
+
+export function getDefaultProfileName() {
+  const store = loadStore();
+  return store.defaultProfile || "default";
 }
 
 export function listProfiles() {
@@ -57,9 +69,7 @@ export function getProfile(name) {
 }
 
 export function addLocalHomeProfile(name, codexHome, opts = {}) {
-  if (!name || !/^[a-zA-Z0-9._-]+$/.test(name)) {
-    throw new Error("Profile name must match /^[a-zA-Z0-9._-]+$/");
-  }
+  assertSafeId(name, "profile name");
   const resolvedHome = path.resolve(
     codexHome.startsWith("~/") ? path.join(os.homedir(), codexHome.slice(2)) : codexHome
   );
@@ -80,9 +90,7 @@ export function addLocalHomeProfile(name, codexHome, opts = {}) {
 }
 
 export function addApiProfile(name, opts = {}) {
-  if (!name || !/^[a-zA-Z0-9._-]+$/.test(name)) {
-    throw new Error("Profile name must match /^[a-zA-Z0-9._-]+$/");
-  }
+  assertSafeId(name, "profile name");
   if (!opts.apiKey && !opts.apiKeyEnv) {
     throw new Error("API profile requires either apiKey or apiKeyEnv");
   }
@@ -117,9 +125,13 @@ export function removeProfile(name) {
   return true;
 }
 
+function tomlString(value) {
+  return JSON.stringify(String(value));
+}
+
 /**
  * Builds child process env and extra `-c` CLI args for spawning `codex app-server --stdio`
- * for the selected profile, completely isolating state across profiles.
+ * for the selected profile, completely isolating state across profiles and writing TOML atomically.
  */
 export function buildCodexSpawnConfig(profileName) {
   const profile = getProfile(profileName);
@@ -131,33 +143,34 @@ export function buildCodexSpawnConfig(profileName) {
   } else if (profile.kind === "api") {
     ensureDir(profile.codexHome, 0o700);
     env.CODEX_HOME = profile.codexHome;
-    const resolvedKey = profile.apiKey || process.env[profile.apiKeyEnv || "OPENAI_API_KEY"];
+    const keyEnvName = profile.apiKeyEnv || "OPENAI_API_KEY";
+    const resolvedKey = profile.apiKey || process.env[keyEnvName];
     if (!resolvedKey) {
       throw new Error(
-        `API profile '${profile.name}' has no API key (env '${profile.apiKeyEnv}' is unset).`
+        `API profile '${profile.name}' has no API key (env '${keyEnvName}' is unset).`
       );
     }
     const envVarName = "YOPO_CODEX_API_KEY";
     env[envVarName] = resolvedKey;
-    env.OPENAI_API_KEY = resolvedKey;
+    if (keyEnvName === "OPENAI_API_KEY") {
+      env.OPENAI_API_KEY = resolvedKey;
+    }
 
-    // Write isolated minimal config.toml for this API profile so we never mutate ~/.codex
     const providerId = "yopo_api";
     const baseUrl = String(profile.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
     const lines = [
-      `model_provider = "${providerId}"`,
-      profile.model ? `model = "${profile.model}"` : null,
-      profile.effort ? `model_reasoning_effort = "${profile.effort}"` : null,
+      `model_provider = ${tomlString(providerId)}`,
+      profile.model ? `model = ${tomlString(profile.model)}` : null,
+      profile.effort ? `model_reasoning_effort = ${tomlString(profile.effort)}` : null,
       "",
       `[model_providers.${providerId}]`,
-      `name = "YOPO API (${profile.name})"`,
-      `base_url = "${baseUrl}"`,
-      `env_key = "${envVarName}"`,
+      `name = ${tomlString(`YOPO API (${profile.name})`)}`,
+      `base_url = ${tomlString(baseUrl)}`,
+      `env_key = ${tomlString(envVarName)}`,
       `wire_api = "responses"`,
     ].filter((x) => x !== null);
-    fs.writeFileSync(path.join(profile.codexHome, "config.toml"), lines.join("\n") + "\n", {
-      mode: 0o600,
-    });
+
+    writeFileAtomic(path.join(profile.codexHome, "config.toml"), lines.join("\n") + "\n", 0o600);
   }
 
   return { profile, env, extraArgs };

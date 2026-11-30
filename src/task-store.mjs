@@ -1,16 +1,22 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { getStateDir, ensureDir, readJsonSafe, writeJsonAtomic } from "./paths.mjs";
+import {
+  assertSafeId,
+  assertSafeTaskCwd,
+  getStateDir,
+  ensureDir,
+  readJsonSafe,
+  writeJsonAtomic,
+} from "./paths.mjs";
+import { getDefaultProfileName } from "./profile-store.mjs";
 
 function getTasksDir() {
   return ensureDir(path.join(getStateDir(), "tasks"), 0o700);
 }
 
 function getTaskPath(taskId) {
-  if (!taskId || !/^[a-zA-Z0-9._-]+$/.test(taskId)) {
-    throw new Error(`Invalid taskId: ${taskId}`);
-  }
+  assertSafeId(taskId, "taskId");
   return path.join(getTasksDir(), `${taskId}.json`);
 }
 
@@ -18,7 +24,7 @@ export function createTask({
   taskId,
   goal,
   cwd,
-  profile = "default",
+  profile = null,
   model = null,
   effort = null,
   sandbox = "workspace-write",
@@ -27,53 +33,66 @@ export function createTask({
   enableCharterChecks = true,
   todos = [],
   wardenConvId = null,
+  createdBy = "parent", // "parent" | "mcp"
+  gitBaseline = null,
 }) {
   if (!goal || !String(goal).trim()) throw new Error("goal is required");
   if (!cwd || !String(cwd).trim()) throw new Error("cwd is required");
+  const safeCwd = assertSafeTaskCwd(cwd);
 
   const id = taskId || `task-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
+  const filePath = getTaskPath(id);
+  if (fs.existsSync(filePath)) {
+    throw new Error(`Task '${id}' already exists. Refusing to overwrite existing task.`);
+  }
+
+  const resolvedProfile = profile || getDefaultProfileName();
   const now = new Date().toISOString();
 
-  const normalizedTodos = (todos.length > 0 ? todos : [{ title: "Complete primary goal", criteria: goal }]).map(
-    (item, idx) => {
-      if (typeof item === "string") {
-        return {
-          id: `T${idx + 1}`,
-          title: item,
-          criteria: item,
-          status: "pending", // pending | in_progress | passed | blocked
-          attempts: 0,
-          gaps: [],
-          lastGateOk: null,
-          updatedAt: now,
-        };
-      }
+  const normalizedTodos = (
+    todos.length > 0 ? todos : [{ title: "Complete primary goal", criteria: goal }]
+  ).map((item, idx) => {
+    if (typeof item === "string") {
       return {
-        id: item.id || `T${idx + 1}`,
-        title: item.title || `Item ${idx + 1}`,
-        criteria: item.criteria || item.title || "",
-        status: "pending",
+        id: `T${idx + 1}`,
+        title: item,
+        criteria: item,
+        status: "pending", // pending | in_progress | passed | blocked
         attempts: 0,
         gaps: [],
         lastGateOk: null,
+        parentWaiveReason: null,
         updatedAt: now,
       };
     }
-  );
+    return {
+      id: item.id || `T${idx + 1}`,
+      title: item.title || `Item ${idx + 1}`,
+      criteria: item.criteria || item.title || "",
+      status: "pending",
+      attempts: 0,
+      gaps: [],
+      lastGateOk: null,
+      parentWaiveReason: null,
+      updatedAt: now,
+    };
+  });
 
   const task = {
-    version: 1,
+    version: 2,
     id,
+    createdBy,
     status: "active", // active | completed | blocked | failed
     goal: String(goal).trim(),
-    cwd: path.resolve(cwd),
-    profile,
+    cwd: safeCwd,
+    profile: resolvedProfile,
     model,
     effort,
     sandbox,
     allowedDirs: Array.isArray(allowedDirs) ? allowedDirs.filter(Boolean) : [],
     gateCommands: Array.isArray(gateCommands) ? gateCommands.filter(Boolean) : [],
     enableCharterChecks: Boolean(enableCharterChecks),
+    gitBaseline: gitBaseline || null,
     wardenConvId,
     codexThreadId: null,
     activeTurnId: null,
@@ -86,7 +105,7 @@ export function createTask({
     updatedAt: now,
   };
 
-  writeJsonAtomic(getTaskPath(id), task, 0o600);
+  writeJsonAtomic(filePath, task, 0o600);
   return task;
 }
 
@@ -114,6 +133,7 @@ export function listTasks() {
     .map((t) => ({
       id: t.id,
       status: t.status,
+      createdBy: t.createdBy || "unknown",
       profile: t.profile,
       cwd: t.cwd,
       goal: t.goal.slice(0, 120),
@@ -124,19 +144,15 @@ export function listTasks() {
 }
 
 /**
- * YOPO Serial Single-Task Rule:
- * Only ONE Todo item may be `in_progress` at a time to prevent attention dilution.
+ * Resolves the target Todo item under the YOPO Serial Todo Wall rule WITHOUT mutating yet,
+ * so failed Codex dispatches don't leave inflated attempt counters.
  */
-export function claimTodoItem(taskId, requestedTodoId = null) {
+export function resolveClaimableTodo(taskId, requestedTodoId = null) {
   const task = loadTask(taskId);
   const current = task.todos.find((t) => t.status === "in_progress");
 
   if (current) {
     if (!requestedTodoId || requestedTodoId === current.id) {
-      current.attempts += 1;
-      current.updatedAt = new Date().toISOString();
-      task.activeTodoId = current.id;
-      saveTask(task);
       return { task, todo: current, resumed: true };
     }
     throw new Error(
@@ -158,13 +174,22 @@ export function claimTodoItem(taskId, requestedTodoId = null) {
   if (target.status === "passed") {
     throw new Error(`Todo item '${target.id}' is already passed.`);
   }
-
-  target.status = "in_progress";
-  target.attempts += 1;
-  target.updatedAt = new Date().toISOString();
-  task.activeTodoId = target.id;
-  saveTask(task);
   return { task, todo: target, resumed: false };
+}
+
+/**
+ * Commits the Todo claim and resets `lastGateOk = null` so stale gate passes
+ * from prior Todos or prior attempts can never pass a new attempt.
+ */
+export function claimTodoItem(taskId, requestedTodoId = null) {
+  const { task, todo, resumed } = resolveClaimableTodo(taskId, requestedTodoId);
+  todo.status = "in_progress";
+  todo.attempts += 1;
+  todo.lastGateOk = null;
+  todo.updatedAt = new Date().toISOString();
+  task.activeTodoId = todo.id;
+  saveTask(task);
+  return { task, todo, resumed };
 }
 
 export function attachGateReport(taskId, report) {
@@ -181,6 +206,20 @@ export function attachGateReport(taskId, report) {
   return task;
 }
 
+/**
+ * Parent-only CLI waiver (never exposed via MCP).
+ */
+export function grantParentWaiver(taskId, todoId, reason) {
+  if (!reason || !String(reason).trim()) throw new Error("Waiver reason is required");
+  const task = loadTask(taskId);
+  const todo = task.todos.find((t) => t.id === todoId);
+  if (!todo) throw new Error(`Todo item '${todoId}' not found in task '${taskId}'.`);
+  todo.parentWaiveReason = String(reason).trim().slice(0, 400);
+  todo.updatedAt = new Date().toISOString();
+  saveTask(task);
+  return { task, todo };
+}
+
 export function recordTodoVerdict(taskId, todoId, verdict, opts = {}) {
   const task = loadTask(taskId);
   const targetId = todoId || task.activeTodoId;
@@ -189,9 +228,14 @@ export function recordTodoVerdict(taskId, todoId, verdict, opts = {}) {
 
   const now = new Date().toISOString();
   if (verdict === "passed") {
-    if (task.lastGateReport && task.lastGateReport.allPassed === false && !opts.waiveReason) {
+    const hasParentWaiver = Boolean(todo.parentWaiveReason);
+    if (todo.lastGateOk !== true && !hasParentWaiver) {
+      const detail =
+        todo.lastGateOk === false
+          ? `latest deterministic gates failed (${task.lastGateReport?.summary || "failed"})`
+          : "no deterministic gate run recorded for this Todo attempt";
       throw new Error(
-        `Cannot mark '${todo.id}' as passed while deterministic gates failed (${task.lastGateReport.summary}). Fix gaps or provide an explicit waiveReason.`
+        `Cannot mark '${todo.id}' as passed because ${detail}. Run warden_run_gates (allPassed=true) or request a parent waiver via 'yopo-task waive'.`
       );
     }
     todo.status = "passed";
@@ -203,12 +247,14 @@ export function recordTodoVerdict(taskId, todoId, verdict, opts = {}) {
     }
   } else if (verdict === "rejected") {
     todo.status = "in_progress";
+    todo.lastGateOk = null;
     todo.gaps.push({
       ts: now,
       attempt: todo.attempts,
-      reason: opts.gapSummary || "Acceptance gap detected",
-      nextInstruction: opts.nextInstruction || "",
+      reason: String(opts.gapSummary || "Acceptance gap detected").slice(0, 600),
+      nextInstruction: String(opts.nextInstruction || "").slice(0, 800),
     });
+    if (todo.gaps.length > 20) todo.gaps = todo.gaps.slice(-20);
     todo.updatedAt = now;
     task.activeTodoId = todo.id;
   } else if (verdict === "blocked") {
@@ -218,8 +264,9 @@ export function recordTodoVerdict(taskId, todoId, verdict, opts = {}) {
     task.blockers.push({
       ts: now,
       todoId: todo.id,
-      reason: opts.blockerReason || "Escalated to parent",
+      reason: String(opts.blockerReason || "Escalated to parent").slice(0, 400),
     });
+    if (task.blockers.length > 20) task.blockers = task.blockers.slice(-20);
     if (task.activeTodoId === todo.id) task.activeTodoId = null;
   } else {
     throw new Error(`Invalid verdict '${verdict}'. Expected: passed | rejected | blocked`);
@@ -243,19 +290,20 @@ export function appendTurnRecord(taskId, record) {
 }
 
 /**
- * Generates a strictly sanitized, pollution-free delivery report for the Parent Agent.
- * Strips all raw Codex prose, tool stdout chatter, and retraction essays.
+ * Generates a strictly sanitized, bounded, pollution-free delivery report for the Parent Agent.
  */
 export function buildSanitizedReport(taskId, opts = {}) {
   const task = loadTask(taskId);
   const passedCount = task.todos.filter((t) => t.status === "passed").length;
   const gate = task.lastGateReport;
+  const allChanged = gate?.changedFiles || [];
+  const allOutOfScope = gate?.outOfScopeFiles || [];
 
   return {
     schema: "yopo-warden.delivery-report.v1",
     taskId: task.id,
     status: task.status,
-    goal: task.goal,
+    goal: task.goal.slice(0, 800),
     cwd: task.cwd,
     profile: task.profile,
     progress: {
@@ -264,28 +312,37 @@ export function buildSanitizedReport(taskId, opts = {}) {
     },
     todos: task.todos.map((t) => ({
       id: t.id,
-      title: t.title,
+      title: String(t.title || "").slice(0, 200),
       status: t.status,
       attempts: t.attempts,
       gapCount: t.gaps.length,
       lastGateOk: t.lastGateOk,
+      parentWaived: Boolean(t.parentWaiveReason),
     })),
-    changedFiles: gate?.changedFiles || [],
-    outOfScopeFiles: gate?.outOfScopeFiles || [],
+    totalChangedFiles: allChanged.length,
+    changedFiles: allChanged.slice(0, 50),
+    totalOutOfScopeFiles: allOutOfScope.length,
+    outOfScopeFiles: allOutOfScope.slice(0, 50),
     gates: gate
       ? {
           allPassed: gate.allPassed,
-          summary: gate.summary,
-          checks: gate.checks.map((c) => ({
+          summary: String(gate.summary || "").slice(0, 300),
+          checks: (gate.checks || []).map((c) => ({
             name: c.name,
             ok: c.ok,
-            detail: c.detail,
+            detail: String(c.detail || "").slice(0, 400),
           })),
         }
       : { allPassed: null, summary: "No gate run recorded", checks: [] },
-    blockers: task.blockers,
+    blockers: (task.blockers || []).slice(-10).map((b) => ({
+      ts: b.ts,
+      todoId: b.todoId,
+      reason: String(b.reason || "").slice(0, 400),
+    })),
     wardenSummary: String(opts.summary || "").slice(0, 1200),
-    contractQuestions: Array.isArray(opts.contractQuestions) ? opts.contractQuestions : [],
+    contractQuestions: (Array.isArray(opts.contractQuestions) ? opts.contractQuestions : [])
+      .slice(0, 10)
+      .map((q) => String(q).slice(0, 400)),
     generatedAt: new Date().toISOString(),
   };
 }

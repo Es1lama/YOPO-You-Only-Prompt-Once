@@ -3,13 +3,14 @@
  * Parent/Human-only CLI for dynamically toggling codex-warden file-read isolation.
  *
  * Security invariant: codex-warden subagents cannot run shell commands (`EnableWriteTools=false`
- * + PreToolUse deny on `run_command`), so ONLY the Parent Agent or user can call this CLI.
+ * + PreToolUse strict allowlist), so ONLY the Parent Agent or human can invoke this CLI.
  */
 
 import fs from "node:fs";
 import {
   grantReadAccess,
   lockWarden,
+  removeConversationAcl,
   listWardens,
   getAclAuditPath,
 } from "../src/acl-store.mjs";
@@ -19,10 +20,11 @@ function printHelp() {
 
 Usage:
   yopo-acl status
-  yopo-acl grant <conversationId> --paths <p1,p2,...> [--ttl 10m] [--reason "..."]
-  yopo-acl grant <conversationId> --all-read [--ttl 10m] [--reason "..."]
-  yopo-acl lock  <conversationId> [--reason "..."]
-  yopo-acl audit [--tail 20]
+  yopo-acl grant  <conversationId> --paths <p1,p2,...> [--ttl 10m] [--reason "..."] [--force]
+  yopo-acl grant  <conversationId> --all-read [--ttl 10m] [--reason "..."] [--force]
+  yopo-acl lock   <conversationId> [--reason "..."] [--force]
+  yopo-acl remove <conversationId>
+  yopo-acl audit  [--tail 20]
 `);
 }
 
@@ -80,6 +82,7 @@ function main() {
       ttl: flags.ttl || "10m",
       noExpire: Boolean(flags["no-expire"]),
       reason: flags.reason,
+      force: Boolean(flags.force),
     });
     console.log(JSON.stringify({ ok: true, entry }, null, 2));
     return;
@@ -91,8 +94,22 @@ function main() {
       console.error("Error: missing <conversationId>");
       process.exit(1);
     }
-    const entry = lockWarden(convId, flags.reason);
+    const entry = lockWarden(convId, {
+      reason: flags.reason,
+      force: Boolean(flags.force),
+    });
     console.log(JSON.stringify({ ok: true, entry }, null, 2));
+    return;
+  }
+
+  if (cmd === "remove") {
+    const convId = positional[1];
+    if (!convId) {
+      console.error("Error: missing <conversationId>");
+      process.exit(1);
+    }
+    const removed = removeConversationAcl(convId);
+    console.log(JSON.stringify({ ok: removed, conversationId: convId }, null, 2));
     return;
   }
 

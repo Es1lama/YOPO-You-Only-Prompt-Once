@@ -1,5 +1,8 @@
+import fs from "node:fs";
 import path from "node:path";
 import {
+  assertSafeId,
+  ensureDir,
   getStateDir,
   readJsonSafe,
   writeJsonAtomic,
@@ -16,43 +19,70 @@ export const READ_TOOLS = new Set([
   "grep_search",
   "find_by_name",
   "list_dir",
-  "read_resource",
 ]);
 
-export const WRITE_EXEC_TOOLS = new Set([
-  "run_command",
-  "edit_file",
-  "write_file",
-  "replace_file_content",
-  "multi_replace_file_content",
-  "command_status",
-  "send_command_input",
+/**
+ * Strict allowlist of MCP tools a `codex-warden` subagent may invoke.
+ * ACL mutations AND `warden_task_create` are intentionally excluded:
+ * wardens operate strictly on immutable Parent-authored tasks (`bin/yopo-task.mjs create`).
+ */
+export const WARDEN_MCP_TOOLS = new Set([
+  "warden_list_profiles",
+  "warden_list_models",
+  "warden_task_status",
+  "warden_codex_dispatch",
+  "warden_codex_wait",
+  "warden_codex_steer",
+  "warden_codex_interrupt",
+  "warden_run_gates",
+  "warden_todo_verdict",
+  "warden_emit_report",
 ]);
 
-export function getAclPath() {
-  return path.join(getStateDir(), "acl.json");
+const ALLOWED_MCP_SERVERS = new Set(["yopo-warden", "yopo-warden_yopo-warden"]);
+
+/**
+ * Non-file, non-exec coordination tools allowed for a warden subagent.
+ * Everything outside this set + WARDEN_MCP_TOOLS (+ READ_TOOLS when parent-granted)
+ * is DEFAULT-DENIED!
+ */
+export const WARDEN_BASE_ALLOWLIST = new Set([
+  "send_message",
+  "update_focus",
+  "update_steps",
+]);
+
+export function getAclDir() {
+  return ensureDir(path.join(getStateDir(), "acl"), 0o700);
 }
 
 export function getAclAuditPath() {
   return path.join(getStateDir(), "acl-audit.jsonl");
 }
 
-function loadAcl() {
-  return readJsonSafe(getAclPath(), { version: 1, conversations: {} });
-}
-
-function saveAcl(acl) {
-  writeJsonAtomic(getAclPath(), acl, 0o600);
+function getConvAclPath(conversationId) {
+  assertSafeId(conversationId, "conversationId");
+  return path.join(getAclDir(), `${conversationId}.json`);
 }
 
 export function getConversationAcl(conversationId) {
-  const acl = loadAcl();
-  return acl.conversations[conversationId] || null;
+  try {
+    const file = getConvAclPath(conversationId);
+    if (!fs.existsSync(file)) return null;
+    return readJsonSafe(file, null);
+  } catch {
+    return null;
+  }
+}
+
+function saveConversationAcl(entry) {
+  const file = getConvAclPath(entry.conversationId);
+  writeJsonAtomic(file, entry, 0o600);
+  return entry;
 }
 
 export function registerWarden(conversationId, meta = {}) {
-  const acl = loadAcl();
-  const existing = acl.conversations[conversationId];
+  const existing = getConversationAcl(conversationId);
   const now = new Date().toISOString();
   if (existing && existing.role === "warden") {
     return existing;
@@ -70,15 +100,14 @@ export function registerWarden(conversationId, meta = {}) {
     updatedAt: now,
     reason: meta.reason || "Auto-locked on warden session detection",
   };
-  acl.conversations[conversationId] = entry;
-  saveAcl(acl);
+  saveConversationAcl(entry);
   appendJsonl(getAclAuditPath(), { ts: now, action: "register_warden", conversationId, meta });
   return entry;
 }
 
 export function registerNormal(conversationId) {
-  const acl = loadAcl();
-  if (acl.conversations[conversationId]) return acl.conversations[conversationId];
+  const existing = getConversationAcl(conversationId);
+  if (existing) return existing;
   const now = new Date().toISOString();
   const entry = {
     conversationId,
@@ -86,100 +115,144 @@ export function registerNormal(conversationId) {
     createdAt: now,
     updatedAt: now,
   };
-  acl.conversations[conversationId] = entry;
-  saveAcl(acl);
-  return entry;
+  return saveConversationAcl(entry);
+}
+
+export function removeConversationAcl(conversationId) {
+  const file = getConvAclPath(conversationId);
+  if (!fs.existsSync(file)) return false;
+  fs.unlinkSync(file);
+  appendJsonl(getAclAuditPath(), {
+    ts: new Date().toISOString(),
+    action: "remove",
+    conversationId,
+  });
+  return true;
 }
 
 export function bindTaskToWarden(conversationId, taskId) {
-  const acl = loadAcl();
-  const entry = acl.conversations[conversationId];
+  const entry = getConversationAcl(conversationId);
   if (!entry || entry.role !== "warden") return null;
+  if (entry.taskId === taskId) return entry;
   entry.taskId = taskId;
   entry.updatedAt = new Date().toISOString();
-  saveAcl(acl);
-  return entry;
+  return saveConversationAcl(entry);
 }
 
 export function grantReadAccess(conversationId, opts = {}) {
-  const acl = loadAcl();
   const nowMs = Date.now();
   const now = new Date(nowMs).toISOString();
   const ttlMs = opts.ttl ? parseDurationMs(opts.ttl) : 10 * 60 * 1000;
   const expiresAt = opts.noExpire ? null : new Date(nowMs + ttlMs).toISOString();
 
-  const existing = acl.conversations[conversationId] || {
+  const existing = getConversationAcl(conversationId);
+  if (existing && existing.role === "normal" && !opts.force) {
+    throw new Error(
+      `Conversation '${conversationId}' is registered as 'normal' (not a warden). Pass --force to override.`
+    );
+  }
+
+  const allowAllRead = Boolean(opts.allowAllRead);
+  const allowedPaths = Array.isArray(opts.allowedPaths)
+    ? [...new Set(opts.allowedPaths.filter(Boolean))]
+    : [];
+  if (!allowAllRead && allowedPaths.length === 0) {
+    throw new Error("grantReadAccess requires at least one path (--paths) or --all-read");
+  }
+
+  const entry = existing || {
     conversationId,
     role: "warden",
     parentConvId: null,
     taskId: null,
     createdAt: now,
   };
-  existing.role = "warden";
-  existing.mode = "READ_ONLY";
-  existing.allowAllRead = Boolean(opts.allowAllRead);
-  existing.allowedPaths = Array.isArray(opts.allowedPaths)
-    ? [...new Set(opts.allowedPaths.filter(Boolean))]
-    : [];
-  existing.expiresAt = expiresAt;
-  existing.updatedAt = now;
-  existing.reason = opts.reason || "Granted by parent/user via yopo-acl";
+  entry.role = "warden";
+  entry.mode = "READ_ONLY";
+  entry.allowAllRead = allowAllRead;
+  entry.allowedPaths = allowedPaths;
+  entry.expiresAt = expiresAt;
+  entry.updatedAt = now;
+  entry.reason = opts.reason || "Granted by parent/user via yopo-acl";
 
-  if (!existing.allowAllRead && existing.allowedPaths.length === 0) {
-    throw new Error("grantReadAccess requires at least one path (--paths) or --all-read");
-  }
-
-  acl.conversations[conversationId] = existing;
-  saveAcl(acl);
+  saveConversationAcl(entry);
   appendJsonl(getAclAuditPath(), {
     ts: now,
     action: "grant_read",
     conversationId,
-    allowAllRead: existing.allowAllRead,
-    allowedPaths: existing.allowedPaths,
+    allowAllRead,
+    allowedPaths,
     expiresAt,
-    reason: existing.reason,
+    reason: entry.reason,
   });
-  return existing;
+  return entry;
 }
 
-export function lockWarden(conversationId, reason = "Locked by parent/user via yopo-acl") {
-  const acl = loadAcl();
+export function lockWarden(conversationId, opts = {}) {
+  const reason = typeof opts === "string" ? opts : opts.reason || "Locked by parent/user via yopo-acl";
+  const force = typeof opts === "object" && Boolean(opts.force);
   const now = new Date().toISOString();
-  const existing = acl.conversations[conversationId] || {
+
+  const existing = getConversationAcl(conversationId);
+  if (existing && existing.role === "normal" && !force) {
+    throw new Error(
+      `Conversation '${conversationId}' is registered as 'normal' (not a warden). Pass --force to lock it as a warden.`
+    );
+  }
+
+  const entry = existing || {
     conversationId,
     role: "warden",
     parentConvId: null,
     taskId: null,
     createdAt: now,
   };
-  existing.role = "warden";
-  existing.mode = "ISOLATED";
-  existing.allowAllRead = false;
-  existing.allowedPaths = [];
-  existing.expiresAt = null;
-  existing.updatedAt = now;
-  existing.reason = reason;
+  entry.role = "warden";
+  entry.mode = "ISOLATED";
+  entry.allowAllRead = false;
+  entry.allowedPaths = [];
+  entry.expiresAt = null;
+  entry.updatedAt = now;
+  entry.reason = reason;
 
-  acl.conversations[conversationId] = existing;
-  saveAcl(acl);
+  saveConversationAcl(entry);
   appendJsonl(getAclAuditPath(), { ts: now, action: "lock", conversationId, reason });
-  return existing;
+  return entry;
 }
 
 export function listWardens() {
-  const acl = loadAcl();
+  const dir = getAclDir();
   const nowMs = Date.now();
-  return Object.values(acl.conversations)
-    .filter((c) => c.role === "warden")
-    .map((c) => {
+  const sevenDaysMs = 7 * 24 * 3600 * 1000;
+  const wardens = [];
+
+  for (const f of fs.readdirSync(dir)) {
+    if (!f.endsWith(".json")) continue;
+    const full = path.join(dir, f);
+    const c = readJsonSafe(full, null);
+    if (!c) continue;
+    if (c.role === "normal") {
+      // Opportunistically prune stale normal-session cache entries > 7 days old
+      const age = nowMs - Date.parse(c.updatedAt || c.createdAt || 0);
+      if (Number.isFinite(age) && age > sevenDaysMs) {
+        try {
+          fs.unlinkSync(full);
+        } catch {
+          // ignore
+        }
+      }
+      continue;
+    }
+    if (c.role === "warden") {
       const expired = Boolean(c.expiresAt && Date.parse(c.expiresAt) <= nowMs);
-      return {
+      wardens.push({
         ...c,
         effectiveMode: c.mode === "READ_ONLY" && !expired ? "READ_ONLY" : "ISOLATED",
         expired,
-      };
-    });
+      });
+    }
+  }
+  return wardens;
 }
 
 export function extractTargetPathsFromToolArgs(toolName, args = {}) {
@@ -202,62 +275,98 @@ export function extractTargetPathsFromToolArgs(toolName, args = {}) {
   return paths;
 }
 
+function isAllowedWardenMcpTool(toolName, args = {}) {
+  const lower = String(toolName || "").toLowerCase();
+
+  // Direct MCP tool invocation (e.g. `warden_codex_dispatch` or `yopo-warden_warden_codex_dispatch`)
+  if (WARDEN_MCP_TOOLS.has(lower)) return true;
+  for (const allowed of WARDEN_MCP_TOOLS) {
+    if (lower.endsWith(`_${allowed}`) || lower.endsWith(`__${allowed}`)) {
+      // Ensure prefix belongs to yopo-warden server
+      if (lower.startsWith("yopo-warden") || lower.startsWith("mcp__yopo-warden")) {
+        return true;
+      }
+    }
+  }
+
+  // Lazy MCP invocation via `call_mcp_tool`
+  if (lower === "call_mcp_tool") {
+    const server = String(args.ServerName || args.serverName || "").trim();
+    const tName = String(args.ToolName || args.toolName || "").trim();
+    return ALLOWED_MCP_SERVERS.has(server) && WARDEN_MCP_TOOLS.has(tName);
+  }
+
+  return false;
+}
+
 /**
- * Evaluates whether a warden conversation may execute `toolName` with `args`.
- * Always returns `{ decision: "allow" | "deny", reason?: string }`.
+ * STRICT ALLOWLIST policy for `role === "warden"`.
+ * - Normal conversations -> immediate `allow`.
+ * - Wardens -> ONLY allowed:
+ *     1) `yopo-warden` MCP tools (validated server + tool name),
+ *     2) `WARDEN_BASE_ALLOWLIST` (`send_message`, `update_focus`, `update_steps`),
+ *     3) `READ_TOOLS` strictly when Parent granted `READ_ONLY` + non-expired TTL + path within `allowedPaths`.
+ * - Every other tool (write/exec, other MCP servers, subagent/swarm/workflow, browser, etc.) is DEFAULT-DENIED!
  */
-export function evaluateWardenToolAccess(entry, toolName, args = {}, workspacePaths = [], cwd = process.cwd()) {
+export function evaluateWardenToolAccess(
+  entry,
+  toolName,
+  args = {},
+  workspacePaths = [],
+  cwd = null
+) {
   if (!entry || entry.role !== "warden") {
     return { decision: "allow" };
   }
 
   const normalizedTool = String(toolName || "").toLowerCase();
 
-  // Wardens NEVER get shell execution or file writes — hard invariant!
-  if (WRITE_EXEC_TOOLS.has(normalizedTool)) {
-    return {
-      decision: "deny",
-      reason: `YOPO_WARDEN_HARD_LOCK: tool '${toolName}' is permanently forbidden for codex-warden subagents. Delegate execution to Codex via yopo-warden MCP tools.`,
-    };
-  }
-
-  // Allow MCP tools, messaging, focus/step tools, etc.
-  if (!READ_TOOLS.has(normalizedTool)) {
+  if (WARDEN_BASE_ALLOWLIST.has(normalizedTool)) {
     return { decision: "allow" };
   }
 
-  // Read/search tool — check mode & TTL
-  const nowMs = Date.now();
-  const isExpired = Boolean(entry.expiresAt && Date.parse(entry.expiresAt) <= nowMs);
-  if (entry.mode !== "READ_ONLY" || isExpired) {
-    const expiredNote = isExpired ? " (temporary parent grant expired)" : "";
-    return {
-      decision: "deny",
-      reason: `YOPO_WARDEN_ISOLATED${expiredNote}: reading/searching project files via '${toolName}' is hard-blocked to prevent context pollution. Review using task contract + Codex evidence + deterministic gate JSON, or ask the parent agent to run 'yopo-acl grant ${entry.conversationId} --paths <dir> --ttl 10m'.`,
-    };
-  }
-
-  if (entry.allowAllRead) {
+  if (isAllowedWardenMcpTool(normalizedTool, args)) {
     return { decision: "allow" };
   }
 
-  const targets = extractTargetPathsFromToolArgs(normalizedTool, args);
-  if (targets.length === 0) {
-    return {
-      decision: "deny",
-      reason: `YOPO_WARDEN_SCOPE_DENIED: '${toolName}' did not specify an explicit target path within parent-granted paths (${entry.allowedPaths.join(", ")}).`,
-    };
-  }
-
-  const roots = workspacePaths && workspacePaths.length > 0 ? workspacePaths : [cwd];
-  for (const target of targets) {
-    if (!matchesAllowedPath(target, entry.allowedPaths, roots)) {
+  if (READ_TOOLS.has(normalizedTool)) {
+    const nowMs = Date.now();
+    const isExpired = Boolean(entry.expiresAt && Date.parse(entry.expiresAt) <= nowMs);
+    if (entry.mode !== "READ_ONLY" || isExpired) {
+      const expiredNote = isExpired ? " (temporary parent grant expired)" : "";
       return {
         decision: "deny",
-        reason: `YOPO_WARDEN_SCOPE_DENIED: path '${target}' is outside parent-granted read paths [${entry.allowedPaths.join(", ")}].`,
+        reason: `YOPO_WARDEN_ISOLATED${expiredNote}: reading/searching project files via '${toolName}' is hard-blocked to prevent context pollution. Review via task contract + Codex evidence + deterministic gate JSON, or ask Parent Agent to run 'yopo-acl grant ${entry.conversationId} --paths <dir> --ttl 10m'.`,
       };
     }
+
+    if (entry.allowAllRead) {
+      return { decision: "allow" };
+    }
+
+    const targets = extractTargetPathsFromToolArgs(normalizedTool, args);
+    if (targets.length === 0) {
+      return {
+        decision: "deny",
+        reason: `YOPO_WARDEN_SCOPE_DENIED: '${toolName}' did not specify an explicit target path within parent-granted paths (${entry.allowedPaths.join(", ")}).`,
+      };
+    }
+
+    for (const target of targets) {
+      if (!matchesAllowedPath(target, entry.allowedPaths, workspacePaths, cwd)) {
+        return {
+          decision: "deny",
+          reason: `YOPO_WARDEN_SCOPE_DENIED: path '${target}' is outside parent-granted read paths [${entry.allowedPaths.join(", ")}].`,
+        };
+      }
+    }
+
+    return { decision: "allow" };
   }
 
-  return { decision: "allow" };
+  // Default-deny ALL other tools (run_command, write/edit, other MCPs, invoke_subagent, swarm, browser, etc.)
+  return {
+    decision: "deny",
+    reason: `YOPO_WARDEN_HARD_LOCK: tool '${toolName}' is not in the codex-warden strict allowlist. Delegate coding to Codex via yopo-warden MCP tools or communicate with Parent via send_message.`,
+  };
 }

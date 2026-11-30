@@ -1,0 +1,25 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "yopo-warden",
+  "displayName": "YOPO Warden (Isolated Codex Subagent)",
+  "version": "0.1.0",
+  "description": "Improved YOPO three-layer isolation plugin for Google Antigravity: spawn file-isolated Antigravity Codex-Warden subagents that absorb Codex noise, enforce Todo-wall gap-loops, run deterministic engineering gates, and support parent-controlled dynamic read-access toggling.",
+  "author": "zz / YOPO",
+  "license": "MIT",
+  "logo": "assets/logo.svg",
+  "keywords": [
+    "yopo",
+    "codex",
+    "antigravity",
+    "subagent",
+    "isolation",
+    "warden",
+    "app-server",
+    "gap-loop"
+  ],
+  "suggestedPrompts": [
+    "使用 yopo-orchestrator 派一个硬隔离的 codex-warden 子代理来完成当前模块开发并通过全部门禁",
+    "查看当前所有 codex-warden 子代理的权限状态和 Codex profile 列表",
+    "临时给指定 codex-warden 开启某个模块目录 10 分钟只读权限"
+  ]
+}

@@ -1,6 +1,8 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
+  PLUGIN_ROOT,
   assertSafeId,
   ensureDir,
   getStateDir,
@@ -45,14 +47,40 @@ const ALLOWED_MCP_SERVERS = new Set(["yopo-warden", "yopo-warden_yopo-warden"]);
 
 /**
  * Coordination tools permitted across Single/Subagent (`send_message`),
- * `run_workflow` (`finish`), and UI progress (`update_focus`, `update_steps`).
+ * `run_workflow` (`finish`), native `/swarm` (`post_message`, `read_board`, `swarm_wait`),
+ * and UI progress (`update_focus`, `update_steps`).
  */
 export const WARDEN_BASE_ALLOWLIST = new Set([
   "send_message",
   "finish",
   "update_focus",
   "update_steps",
+  "post_message",
+  "read_board",
+  "swarm_wait",
 ]);
+
+const SELF_META_READ_TOOLS = new Set(["read_file", "view_file"]);
+
+function getWardenSelfMetadataDirs() {
+  const home = os.homedir();
+  return [
+    path.join(home, ".gemini", "antigravity", "mcp", "yopo-warden_yopo-warden"),
+    path.join(home, ".gemini", "antigravity", "mcp", "yopo-warden"),
+    path.join(home, ".gemini", "antigravity-cli", "mcp", "yopo-warden_yopo-warden"),
+    path.join(home, ".gemini", "antigravity-cli", "mcp", "yopo-warden"),
+    path.join(PLUGIN_ROOT, "skills", "yopo-warden"),
+    path.join(home, ".gemini", "config", "plugins", "yopo-warden", "skills", "yopo-warden"),
+  ];
+}
+
+function isWardenSelfMetadataRead(normalizedTool, args, workspacePaths, cwd) {
+  if (!SELF_META_READ_TOOLS.has(normalizedTool)) return false;
+  const targets = extractTargetPathsFromToolArgs(normalizedTool, args);
+  if (targets.length === 0) return false;
+  const metaDirs = getWardenSelfMetadataDirs();
+  return targets.every((target) => matchesAllowedPath(target, metaDirs, workspacePaths, cwd));
+}
 
 export function getAclDir() {
   return ensureDir(path.join(getStateDir(), "acl"), 0o700);
@@ -210,6 +238,7 @@ export function configureAgentAutonomy(conversationId, cfg = {}) {
     existing.reason = cfg.reason || "Configured as ISOLATED pure Codex warden via Dashboard/CLI";
   }
 
+  existing.manuallyConfigured = true;
   existing.updatedAt = now;
   existing.lastSeenAt = now;
   saveConversationAcl(existing);
@@ -423,6 +452,10 @@ export function evaluateWardenToolAccess(
   }
 
   if (READ_TOOLS.has(normalizedTool)) {
+    if (isWardenSelfMetadataRead(normalizedTool, args, workspacePaths, cwd)) {
+      return { decision: "allow" };
+    }
+
     const nowMs = Date.now();
     const isExpired = Boolean(entry.expiresAt && Date.parse(entry.expiresAt) <= nowMs);
     if (entry.mode !== "READ_ONLY" || isExpired) {

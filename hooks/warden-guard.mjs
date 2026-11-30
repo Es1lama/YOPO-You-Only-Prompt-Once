@@ -11,6 +11,7 @@
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   getConversationAcl,
@@ -24,7 +25,10 @@ import { getStateDir, readJsonSafe } from "../src/paths.mjs";
 const WARDEN_MARKER = "[YOPO_WARDEN_SESSION]";
 const WARDEN_MARKER_PREFIX_RE = /^\[YOPO_WARDEN_SESSION(?:\s+task=([a-zA-Z0-9._-]+))?\](?:\r?\n|\s|$)/;
 const WARDEN_TYPE_RE = /^(?:codex[-_]warden|yopo[-_]warden)$/i;
+const TEAMWORK_WORKER_TYPE_RE = /^teamwork[-_]worker$/i;
+const WARDEN_ROLE_RE = /\bcodex[-_]warden\b/i;
 const SWARM_WARDEN_NAME_RE = /^(?:codex[-_]warden|yopo[-_]warden)(?:[-_][a-zA-Z0-9_-]+)?$/i;
+const SWARM_TOOLS = new Set(["read_board", "post_message", "swarm_wait", "swarm"]);
 
 // Subagent / Swarm step-0 SYSTEM_MESSAGE anchored match (matches right after `content=` or on its own line in a swarm header, never mid-sentence!)
 const ANCHORED_SYS_MARKER_RE = /(?:content=|\r?\n)\[YOPO_WARDEN_SESSION(?:\s+task=([a-zA-Z0-9._-]+))?\](?:\r?\n|\s|$)/;
@@ -62,12 +66,116 @@ function readFirstLine(filePath) {
   }
 }
 
-function detectConversationRole(payload) {
+function getCandidateBrainDirs(transcriptPath) {
+  if (process.env.YOPO_WARDEN_BRAIN_DIR) {
+    return [path.resolve(process.env.YOPO_WARDEN_BRAIN_DIR)];
+  }
+  const dirs = [];
+  if (transcriptPath && typeof transcriptPath === "string") {
+    const logsDir = path.dirname(path.resolve(transcriptPath));
+    const sysGenDir = path.dirname(logsDir);
+    if (path.basename(logsDir) === "logs" && path.basename(sysGenDir) === ".system_generated") {
+      const convDir = path.dirname(sysGenDir);
+      const brainDir = path.dirname(convDir);
+      if (brainDir && !dirs.includes(brainDir)) dirs.push(brainDir);
+    }
+  }
+  const defaultBrains = [
+    path.join(os.homedir(), ".gemini", "antigravity", "brain"),
+    path.join(os.homedir(), ".gemini", "antigravity-cli", "brain"),
+  ];
+  for (const b of defaultBrains) {
+    if (!dirs.includes(b)) dirs.push(b);
+  }
+  return dirs;
+}
+
+/**
+ * Looks up `convId` in native `/swarm` roster files:
+ *   `<brainDir>/<coordinatorConvId>/.system_generated/swarm/members.json`
+ * Returns `{ coordinatorConvId, memberName }` when found, or `null`.
+ */
+function findSwarmMember(convId, transcriptPath) {
+  if (!convId) return null;
+  for (const brainDir of getCandidateBrainDirs(transcriptPath)) {
+    if (!fs.existsSync(brainDir)) continue;
+    let entries;
+    try {
+      entries = fs.readdirSync(brainDir);
+    } catch {
+      continue;
+    }
+    for (const dirId of entries) {
+      const membersFile = path.join(brainDir, dirId, ".system_generated", "swarm", "members.json");
+      if (!fs.existsSync(membersFile)) continue;
+      const roster = readJsonSafe(membersFile, null);
+      const members = roster?.members;
+      if (!members || typeof members !== "object") continue;
+      for (const [memberName, info] of Object.entries(members)) {
+        if (info && info.conversation_id === convId) {
+          return { coordinatorConvId: dirId, memberName };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function didLastPlannerTurnCallSwarmWait(transcriptPath) {
+  try {
+    if (!transcriptPath || !fs.existsSync(transcriptPath)) return false;
+    const stat = fs.statSync(transcriptPath);
+    const readBytes = Math.min(stat.size, 32768);
+    if (readBytes <= 0) return false;
+    const fd = fs.openSync(transcriptPath, "r");
+    let tail = "";
+    try {
+      const buf = Buffer.alloc(readBytes);
+      fs.readSync(fd, buf, 0, readBytes, stat.size - readBytes);
+      tail = buf.toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    const lines = tail.split("\n").filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const step = JSON.parse(lines[i]);
+        if (step?.type === "PLANNER_RESPONSE") {
+          const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+          return calls.some((tc) => tc?.name === "swarm_wait");
+        }
+      } catch {
+        // Ignore truncated leading line
+      }
+    }
+  } catch {
+    // Best-effort
+  }
+  return false;
+}
+
+function detectConversationRole(payload, { isSessionStart = false, toolName = "" } = {}) {
   const convId = payload.conversationId;
   if (!convId) return null;
 
   const cached = getConversationAcl(convId);
-  if (cached) return cached;
+  if (cached) {
+    if (cached.role === "warden" || cached.manuallyConfigured) {
+      return cached;
+    }
+    if (SWARM_TOOLS.has(String(toolName || "").toLowerCase())) {
+      const swarmHit = findSwarmMember(convId, payload.transcriptPath);
+      if (swarmHit && SWARM_WARDEN_NAME_RE.test(swarmHit.memberName)) {
+        return registerWarden(convId, {
+          orchestrationKind: "swarm",
+          parentConvId: swarmHit.coordinatorConvId,
+          label: swarmHit.memberName,
+          reason: `Auto-locked via native swarm roster (${swarmHit.memberName})`,
+        });
+      }
+    }
+    return cached;
+  }
 
   // Check explicit agent metadata if provided by Antigravity CLI/IDE (`--agent codex-warden`)
   const explicitAgentName = String(
@@ -77,6 +185,25 @@ function detectConversationRole(payload) {
     return registerWarden(convId, {
       orchestrationKind: "single_agent",
       reason: `Auto-locked via payload agent=${explicitAgentName}`,
+    });
+  }
+
+  // Check native `/swarm` roster (`members.json`) before step-0 parsing:
+  // authoritative even when Antigravity puts the worker's brief on the board instead of step 0.
+  const swarmHit = findSwarmMember(convId, payload.transcriptPath);
+  if (swarmHit) {
+    if (SWARM_WARDEN_NAME_RE.test(swarmHit.memberName)) {
+      return registerWarden(convId, {
+        orchestrationKind: "swarm",
+        parentConvId: swarmHit.coordinatorConvId,
+        label: swarmHit.memberName,
+        reason: `Auto-locked via native swarm roster (${swarmHit.memberName})`,
+      });
+    }
+    return registerNormal(convId, {
+      orchestrationKind: "swarm",
+      parentConvId: swarmHit.coordinatorConvId,
+      label: swarmHit.memberName,
     });
   }
 
@@ -105,19 +232,20 @@ function detectConversationRole(payload) {
     return null;
   }
 
-  // Case A: Subagent (`invoke_subagent`) or Swarm worker (`swarm add`) -> step 0 is SYSTEM_MESSAGE
+  // Case A: Subagent (`invoke_subagent` / `/teamwork`) or Swarm worker -> step 0 is SYSTEM_MESSAGE
   if (step0?.type === "SYSTEM_MESSAGE" && typeof step0.content === "string") {
     const content = step0.content;
     const match = content.match(ANCHORED_SYS_MARKER_RE);
     if (match) {
       const senderMatch = content.match(/sender=([0-9a-f-]{8,})/i);
       return registerWarden(convId, {
-        orchestrationKind: "subagent_or_swarm",
+        orchestrationKind: "subagent",
         parentConvId: senderMatch ? senderMatch[1] : null,
         taskId: match[1] || null,
         reason: "Auto-locked via anchored SYSTEM_MESSAGE warden marker",
       });
     }
+    if (isSessionStart) return null;
     const senderMatch = content.match(/sender=([0-9a-f-]{8,})/i);
     return registerNormal(convId, {
       orchestrationKind: "subagent",
@@ -138,15 +266,19 @@ function detectConversationRole(payload) {
     }
   }
 
+  if (isSessionStart) return null;
   return registerNormal(convId, { orchestrationKind: "main" });
 }
 
 function handleParentInvokeSubagent(payload) {
   const args = payload.toolCall?.args || {};
   const typeName = String(args.TypeName || "").trim();
+  const role = String(args.Role || "").trim();
   const prompt = String(args.Prompt || "");
 
-  if (!WARDEN_TYPE_RE.test(typeName)) {
+  const isWardenType = WARDEN_TYPE_RE.test(typeName);
+  const isTeamworkWarden = TEAMWORK_WORKER_TYPE_RE.test(typeName) && WARDEN_ROLE_RE.test(role);
+  if (!isWardenType && !isTeamworkWarden) {
     return { decision: "allow" };
   }
 
@@ -172,10 +304,12 @@ function handleParentSwarmAdd(payload) {
     return { decision: "allow" };
   }
   if (!WARDEN_MARKER_PREFIX_RE.test(brief.trimStart())) {
+    const cliBridgeHint =
+      "[YOPO Swarm CLI Bridge] Native /swarm workers do not inherit MCP/hooks. Do NOT read/edit project code directly; run `node ~/.gemini/config/plugins/yopo-warden/bin/yopo-codex.mjs supervise <taskId>` (for hard PreToolUse-isolated Codex supervision) or `yopo-codex.mjs status|run|followup|log|reset|verdict|report <taskId>` via `run_command`.";
     return {
       decision: "allow",
       overwrite: {
-        brief: `${WARDEN_MARKER}\n${brief}`,
+        brief: `${WARDEN_MARKER}\n${cliBridgeHint}\n\n${brief}`,
       },
     };
   }
@@ -222,6 +356,9 @@ function handleStop(payload) {
   }
   if (payload.continuationActive === true) return {};
   if (payload.terminationReason && payload.terminationReason !== "NO_TOOL_CALL") return {};
+  if (entry.orchestrationKind === "swarm" && didLastPlannerTurnCallSwarmWait(payload.transcriptPath)) {
+    return {};
+  }
 
   const tasksDir = path.join(getStateDir(), "tasks");
   if (!fs.existsSync(tasksDir)) return {};
@@ -267,7 +404,7 @@ function main() {
   const event = payload.hookEventName || "";
 
   if (event === "SessionStart") {
-    detectConversationRole(payload);
+    detectConversationRole(payload, { isSessionStart: true });
     process.stdout.write(JSON.stringify({}));
     return;
   }
@@ -276,7 +413,7 @@ function main() {
     const toolName = payload.toolCall?.name || "";
     const args = payload.toolCall?.args || {};
 
-    const entry = detectConversationRole(payload);
+    const entry = detectConversationRole(payload, { toolName });
 
     if (entry && entry.role === "warden" && entry.mode !== "UNRESTRICTED") {
       const verdict = evaluateWardenToolAccess(

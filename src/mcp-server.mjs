@@ -3,8 +3,10 @@
  * YOPO Warden Stdio MCP Server (v1.0 — Session Log Audit, 4-Part Evidence & Fresh Session Reset)
  */
 
+import path from "node:path";
 import readline from "node:readline";
 import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { listProfiles, getProfile } from "./profile-store.mjs";
 import {
@@ -269,7 +271,7 @@ function resolveEffectiveProfileForTask(task) {
   return task.profile;
 }
 
-async function handleToolCall(name, args = {}) {
+export async function handleToolCall(name, args = {}) {
   switch (name) {
     case "warden_list_profiles": {
       return { profiles: listProfiles() };
@@ -872,4 +874,14 @@ function startServer() {
   rl.on("close", shutdown);
 }
 
-startServer();
+export function closePool() {
+  pool.closeAll();
+}
+
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainModule) {
+  startServer();
+}

@@ -170,14 +170,23 @@ test("MCP E2E v1.0: Session Log inspection, stall->steer recovery, Clean-Slate F
     assert.equal(w2.data.status, "completed");
     assert.equal(w2.data.gateReport.allPassed, true);
 
-    // Warden inspects Codex's real Session Log via `warden_read_session_log`!
+    // Warden naturally asks a conversational follow-up question (`warden_codex_followup`) without incrementing attempts!
+    const follow = await client.callTool("warden_codex_followup", {
+      taskId: "e2e-calc",
+      question: "What does add(0, -5) return?",
+    });
+    assert.equal(follow.isError, false);
+    assert.match(follow.data.codexReply, /add\(0, -5\) returns -5/);
+    assert.equal(follow.data.filesChanged, 0);
+
+    // Warden can also spot-check Codex's compact Session Log on demand via `warden_read_session_log`
     const slog = await client.callTool("warden_read_session_log", { taskId: "e2e-calc", limit: 5 });
     assert.equal(slog.isError, false);
-    assert.equal(slog.data.turnCountReturned, 2);
-    const lastTurnLog = slog.data.sessionLogs[1];
-    assert.equal(lastTurnLog.commands.length, 1);
-    assert.match(lastTurnLog.commands[0].outputSnippet, /add\(2,3\)=5 OK/);
-    assert.equal(lastTurnLog.reasoningLog.length, 1);
+    assert.equal(slog.data.turnCountReturned, 3);
+    const codeTurnLog = slog.data.sessionLogs[1];
+    assert.equal(codeTurnLog.commands.length, 1);
+    assert.match(codeTurnLog.commands[0].outputSnippet, /add\(2,3\)=5 OK/);
+    assert.equal(codeTurnLog.reasoningLog.length, 1);
 
     await client.callTool("warden_todo_verdict", { taskId: "e2e-calc", verdict: "passed" });
 
@@ -217,33 +226,14 @@ test("MCP E2E v1.0: Session Log inspection, stall->steer recovery, Clean-Slate F
     const pass2 = await client.callTool("warden_todo_verdict", { taskId: "e2e-calc", verdict: "passed" });
     assert.equal(pass2.data.taskStatus, "completed");
 
-    // Vague report WITHOUT fileEvidences MUST be rejected!
-    const badReport = await client.callTool("warden_emit_report", {
-      taskId: "e2e-calc",
-      summary: "Modified 1 file, all tests pass.",
-    });
-    assert.equal(badReport.isError, true);
-    assert.match(badReport.text, /EVIDENCE_REQUIRED/);
-
-    // Full 4-part causal evidence report succeeds!
+    // Concise natural report succeeds without forcing bloated 4-part forms!
     const goodReport = await client.callTool("warden_emit_report", {
       taskId: "e2e-calc",
-      summary: "Implemented add(a,b) and mul(a,b) with verified gates and fresh session reset.",
-      fileEvidences: [
-        {
-          file: "mod_finance/calc.mjs",
-          whyChanged: "Module needed exported add(a,b) and mul(a,b) arithmetic functions.",
-          whatChanged: "Exported const add = (a, b) => a + b and const mul = (a, b) => a * b.",
-          whyThisApproach: "Pure ES module functions with zero side effects match contract.",
-          observedEffect: "Gate command and Session Log node checks exited 0 (add(2,3)=5, mul(3,4)=12).",
-          sessionTurnId: w3.data.turnId,
-        },
-      ],
+      summary: "Implemented add(a,b) and mul(a,b); all gates passed.",
     });
     assert.equal(goodReport.isError, false);
     assert.equal(goodReport.data.schema, "yopo-warden.delivery-report.v2");
     assert.equal(goodReport.data.sessionResetsUsed, 1);
-    assert.equal(goodReport.data.fileEvidences.length, 1);
   } finally {
     client.close();
   }
@@ -410,7 +400,7 @@ test("Mode 1 Direct API Worker (`direct_api`) E2E: executes tool loop, blocks ou
     assert.equal(waited.isError, false);
     assert.equal(waited.data.status, "completed");
     assert.equal(waited.data.gateReport.allPassed, true);
-    assert.equal(waited.data.sessionLogDigest.declinedOutOfScopeEdits.length, 1);
+    assert.equal(waited.data.stats.declinedOutOfScopeCount, 1);
     assert.equal(fs.existsSync(path.join(repo, "forbidden/evil.js")), false);
   } finally {
     client.close();

@@ -240,6 +240,26 @@ rl.on("line", async (line) => {
       };
 
       waitingSteerResolvers.set(threadId, () => setTimeout(finishTurn2, 80));
+    } else if (threadId === "thr_1" && t.turns === 3) {
+      // Turn 3 on thr_1: conversational follow-up question (`warden_codex_followup`) without touching files!
+      send({
+        jsonrpc: "2.0",
+        method: "item/completed",
+        params: {
+          threadId,
+          turnId,
+          item: {
+            id: "msg_followup",
+            type: "agentMessage",
+            text: `Follow-up answer: add(0, -5) returns -5 using standard JS IEEE-754 addition; received question="${promptText}".`,
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "turn/completed",
+        params: { threadId, turn: { id: turnId, status: "completed" } },
+      });
     } else {
       // Fresh-reset thread (thr_2+): implements mul(a,b) cleanly and echoes pitfalls/notes confirmation
       fs.mkdirSync(path.join(t.cwd, "mod_finance"), { recursive: true });

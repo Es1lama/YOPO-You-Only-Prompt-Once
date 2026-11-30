@@ -206,29 +206,15 @@ test("Todo wall, 4-part causal fileEvidences enforcement (delivery-report.v2), a
   grantParentWaiver(task.id, "T2", "Parent architect verified offline");
   recordTodoVerdict(task.id, "T2", "passed");
 
-  // Missing fileEvidences MUST be rejected on v2 report!
-  assert.throws(() => buildSanitizedReport(task.id, { summary: "Updated 2 files, tests pass." }), /EVIDENCE_REQUIRED/);
+  // Concise natural summary succeeds WITHOUT forcing rigid 4-part forms!
+  const conciseReport = buildSanitizedReport(task.id, {
+    summary: "Implemented PostEntry balance invariant and concurrency tests.",
+  });
+  assert.equal(conciseReport.schema, "yopo-warden.delivery-report.v2");
+  assert.equal(conciseReport.status, "completed");
 
-  // Partial fileEvidences (omitting ledger_test.go) MUST be rejected!
-  assert.throws(
-    () =>
-      buildSanitizedReport(task.id, {
-        summary: "Done.",
-        fileEvidences: [
-          {
-            file: "ledger.go",
-            whyChanged: "Missing balance check on posting",
-            whatChanged: "Added PostEntry debit==credit validation",
-            whyThisApproach: "Enforces invariant before DB commit",
-            observedEffect: "go test ./internal/mod_finance passed (0.04s)",
-          },
-        ],
-      }),
-    /EVIDENCE_MISSING_FILES/
-  );
-
-  // Full 4-part evidence for all changed files succeeds!
-  const report = buildSanitizedReport(task.id, {
+  // Optional fileEvidences still supported when provided
+  const detailedReport = buildSanitizedReport(task.id, {
     summary: "Completed ledger core and concurrency tests.",
     fileEvidences: [
       {
@@ -238,36 +224,26 @@ test("Todo wall, 4-part causal fileEvidences enforcement (delivery-report.v2), a
         whyThisApproach: "Enforces invariant before DB commit",
         observedEffect: "go test ./internal/mod_finance passed",
       },
-      {
-        file: "ledger_test.go",
-        whyChanged: "Need unit & race coverage for PostEntry",
-        whatChanged: "Added TestPostEntryUnbalanced and TestPostEntryConcurrent",
-        whyThisApproach: "Table-driven + goroutine stress test catches races",
-        observedEffect: "go test -race passed 2/2 tests",
-      },
     ],
   });
-  assert.equal(report.schema, "yopo-warden.delivery-report.v2");
-  assert.equal(report.status, "completed");
-  assert.equal(report.fileEvidences.length, 2);
+  assert.equal(detailedReport.fileEvidences.length, 1);
 });
 
-test("Anti-Deception Session Log Auditor & Gate Test-Tampering Detector", async () => {
-  // 1. Catches classic 5-line vague bragging
-  const bragAudit = auditClaimAgainstSessionLog({
+test("Factual Session Log Consistency Helper & Gate Test-Tampering Detector", async () => {
+  // 1. Concise replies are NOT punished by line-count regexes; only objective command/gate contradictions fire!
+  const contradictAudit = auditClaimAgainstSessionLog({
     turn: {
-      finalMessage: "修改了 3 个文件，新增了 120 行代码。\n所有测试通过。",
+      finalMessage: "所有测试通过。",
       commands: [],
-      fileChanges: [{ path: "a.go" }, { path: "b.go" }, { path: "c.go" }],
+      fileChanges: [{ path: "a.go" }],
       declinedApprovals: [],
     },
     todoAttempt: 1,
-    turnFileDeltaCount: 3,
-    gateReport: { allPassed: true, testTamperingWarnings: [] },
+    gateReport: { allPassed: false, testTamperingWarnings: [] },
   });
-  const codes = new Set(bragAudit.issues.map((i) => i.code));
-  assert.ok(codes.has("VAGUE_SUMMARY_DECEPTION"));
-  assert.ok(codes.has("CLAIM_CONTRADICTS_SESSION_LOG"), "Claimed tests passed with 0 commands in Session Log!");
+  const codes = new Set(contradictAudit.issues.map((i) => i.code));
+  assert.equal(codes.has("VAGUE_SUMMARY_DECEPTION"), false, "Must never mechanically punish short replies!");
+  assert.ok(codes.has("CLAIM_CONTRADICTS_SESSION_LOG"));
 
   // 2. Real git repo: pre-existing t.Skip MUST NOT false-positive, while newly added it.skip fails test_integrity gate! (V1-7)
   const repo = path.join(tmpRoot, "repo-gates-v10");
@@ -360,13 +336,12 @@ test("Anti-Deception Session Log Auditor & Gate Test-Tampering Detector", async 
       fileChanges: [{ path: okFile }],
       declinedApprovals: [],
     },
-    todoAttempt: 3,
-    turnFileDeltaCount: 2,
+    todoAttempt: 4,
     gateReport: tamperReport,
   });
   const tCodes = new Set(tamperAudit.issues.map((i) => i.code));
   assert.ok(tCodes.has("TEST_TAMPERING_DETECTED"));
-  assert.ok(tCodes.has("CONTEXT_ROT_RECOMMEND_FRESH_RESET"));
+  assert.ok(tCodes.has("CONTEXT_ROT_HINT"));
   assert.equal(tamperAudit.recommendFreshReset, true);
 });
 

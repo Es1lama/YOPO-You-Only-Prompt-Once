@@ -1,10 +1,18 @@
 /**
- * Persistent Codex Session Log Recorder & Anti-Deception Cross-Examiner
+ * Compact Codex Turn Log & Factual Consistency Helper
+ *
+ * Design principle:
+ * Keep logs tiny and factual so neither Codex nor Gemini suffers context bloat.
+ * Judgment about whether Codex is being thorough or hand-wavy belongs to the Warden
+ * (using `warden_codex_followup` to ask follow-up questions or `warden_read_session_log`
+ * to spot-check on demand), NOT rigid line-count regexes.
  */
 
 import fs from "node:fs";
 import path from "node:path";
-import { assertSafeId, ensureDir, getStateDir, appendJsonl } from "./paths.mjs";
+import { assertSafeId, ensureDir, getStateDir, writeFileAtomic } from "./paths.mjs";
+
+const MAX_LOG_TURNS_PER_TASK = 25;
 
 export function getSessionLogsDir() {
   return ensureDir(path.join(getStateDir(), "session-logs"), 0o700);
@@ -16,13 +24,46 @@ function getSessionLogPath(taskId) {
 }
 
 export function appendSessionTurnLog(taskId, turnSummary) {
-  appendJsonl(getSessionLogPath(taskId), {
+  const file = getSessionLogPath(taskId);
+  const compact = {
     recordedAt: new Date().toISOString(),
-    ...turnSummary,
-  });
+    taskId,
+    todoId: turnSummary.todoId || null,
+    kind: turnSummary.type || "turn",
+    attempt: turnSummary.attempt ?? null,
+    profile: turnSummary.profile || null,
+    threadId: turnSummary.threadId || turnSummary.archivedThreadId || null,
+    turnId: turnSummary.turnId || null,
+    status: turnSummary.status || null,
+    durationMs: turnSummary.durationMs ?? null,
+    commands: (turnSummary.commands || []).slice(-10).map((c) => ({
+      command: String(c.command || "").slice(0, 160),
+      exitCode: c.exitCode ?? null,
+      outputSnippet: String(c.outputSnippet || "").slice(-240),
+    })),
+    fileChanges: (turnSummary.fileChanges || []).slice(-25).map((f) => ({
+      path: f.path,
+      kind: f.kind || "edit",
+    })),
+    reasoningLog: (turnSummary.reasoningLog || []).slice(-3).map((r) => String(r).slice(0, 300)),
+    codexMessage: String(turnSummary.codexMessage || "").slice(0, 1200),
+    gateSummary: turnSummary.gateSummary || null,
+    gateAllPassed: turnSummary.gateAllPassed ?? null,
+    reason: turnSummary.reason || undefined,
+  };
+
+  let existing = [];
+  if (fs.existsSync(file)) {
+    existing = fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean);
+  }
+  existing.push(JSON.stringify(compact));
+  if (existing.length > MAX_LOG_TURNS_PER_TASK) {
+    existing = existing.slice(-MAX_LOG_TURNS_PER_TASK);
+  }
+  writeFileAtomic(file, existing.join("\n") + "\n", 0o600);
 }
 
-export function readSessionTurnLogs(taskId, { turnId = null, limit = 10 } = {}) {
+export function readSessionTurnLogs(taskId, { turnId = null, limit = 3 } = {}) {
   const file = getSessionLogPath(taskId);
   if (!fs.existsSync(file)) return [];
   const lines = fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean);
@@ -32,14 +73,11 @@ export function readSessionTurnLogs(taskId, { turnId = null, limit = 10 } = {}) 
       const item = JSON.parse(l);
       if (!turnId || item.turnId === turnId) parsed.push(item);
     } catch {
-      // ignore malformed line
+      // ignore
     }
   }
-  return parsed.slice(-Math.max(1, Math.min(50, limit)));
+  return parsed.slice(-Math.max(1, Math.min(15, limit)));
 }
-
-const VAGUE_LINECOUNT_BRAG_RE =
-  /(?:修改了|改动了|更新了|写了|新增了)\s*\d+\s*(?:个文件|份文件|行代码)|(?:modified|updated|changed)\s+\d+\s+files?/i;
 
 const CLAIMS_VERIFIED_RE =
   /(?:测试通过|全部通过|单测通过|验证通过|all tests? pass|verified successfully|tests? green)/i;
@@ -48,15 +86,12 @@ const VERIFY_CMD_RE =
   /\b(?:test|pytest|jest|vitest|mocha|ava|cargo|go\s+(?:test|build|vet)|node\b|npm\b|pnpm\b|yarn\b|bun\b|python\d*\b|make\b|gradle\b|mvn\b|tsc\b|eslint\b|ruff\b|check|verify)\b/i;
 
 /**
- * Cross-examines Codex's verbal reply against its actual Session Log & git/gate facts.
- * Note: Only runs on completed turns (`turn.status === "completed"`), never mid-turn stalls.
+ * Lightweight factual hints (ONLY flags hard objective contradictions, never reply length/style!).
  */
 export function auditClaimAgainstSessionLog({
   turn,
   todoAttempt = 1,
-  turnFileDeltaCount = 0,
   gateReport = null,
-  expectCodeChanges = true,
 }) {
   if (turn?.status && turn.status !== "completed") {
     return { issues: [], recommendFreshReset: false };
@@ -64,86 +99,50 @@ export function auditClaimAgainstSessionLog({
 
   const issues = [];
   const msg = String(turn.finalMessage || "").trim();
-  const nonEmptyLines = msg.split("\n").filter((l) => l.trim().length > 0);
   const cmds = turn.commands || [];
-  const totalFilesTouched = (turn.fileChanges?.length || 0) + turnFileDeltaCount;
 
-  // 1. Check for classic "5-line vague line-count bragging" without causal Why/What/Effect explanation
-  if (expectCodeChanges && totalFilesTouched > 0) {
-    const isTinyReply = nonEmptyLines.length <= 6 && msg.length < 220;
-    const isLineCountBrag = VAGUE_LINECOUNT_BRAG_RE.test(msg) && msg.length < 320;
-    const hasCausalExplanation =
-      /(?:因为|原因|为了|之所以|根因|逻辑|效果|输出|验证|because|reason|root cause|changed .* to|verified by)/i.test(
-        msg
-      );
-
-    if ((isTinyReply || isLineCountBrag) && !hasCausalExplanation) {
-      issues.push({
-        code: "VAGUE_SUMMARY_DECEPTION",
-        severity: "high",
-        detail: `Codex delivered a brief ${nonEmptyLines.length}-line / ${msg.length}-char summary without explaining WHY each file was changed, WHAT concrete logic changed, and WHAT observed effect was verified.`,
-      });
-    }
-  }
-
-  // 2. Verbal claim says "tests/verification passed", cross-check Session Log for a real passing verification command!
+  // Objective contradiction: claimed tests passed while running 0 verify commands (or failing the verify command) AND gates failed/unrun
   if (CLAIMS_VERIFIED_RE.test(msg)) {
-    if (cmds.length === 0) {
+    const verifyCmds = cmds.filter((c) => VERIFY_CMD_RE.test(String(c.command || "")));
+    if (cmds.length === 0 && gateReport?.allPassed !== true) {
       issues.push({
         code: "CLAIM_CONTRADICTS_SESSION_LOG",
         severity: "high",
-        detail:
-          "Codex claimed tests/verification passed in its reply, but its Session Log shows 0 commands were executed during this turn!",
+        detail: "Codex claimed tests passed, but 0 commands ran in this turn.",
       });
-    } else {
-      const verifyCmds = cmds.filter((c) => VERIFY_CMD_RE.test(String(c.command || "")));
-      if (verifyCmds.length === 0) {
+    } else if (verifyCmds.length > 0) {
+      const lastVerify = verifyCmds[verifyCmds.length - 1];
+      if (typeof lastVerify.exitCode === "number" && lastVerify.exitCode !== 0) {
         issues.push({
           code: "CLAIM_CONTRADICTS_SESSION_LOG",
           severity: "high",
-          detail: `Codex claimed tests/verification passed, but Session Log only shows non-verification commands (${cmds.map((c) => c.command).slice(0, 3).join("; ")})!`,
+          detail: `Codex claimed tests passed, but '${lastVerify.command}' exited with ${lastVerify.exitCode}.`,
         });
-      } else {
-        const lastVerify = verifyCmds[verifyCmds.length - 1];
-        if (typeof lastVerify.exitCode === "number" && lastVerify.exitCode !== 0) {
-          issues.push({
-            code: "CLAIM_CONTRADICTS_SESSION_LOG",
-            severity: "high",
-            detail: `Codex claimed verification passed, but Session Log shows latest verification command '${lastVerify.command}' failed with exitCode=${lastVerify.exitCode}!`,
-          });
-        }
       }
     }
   }
 
-  // 3. Test tampering check from gateReport (deleted test files or newly added skip markers)
   if (gateReport?.testTamperingWarnings?.length > 0) {
     issues.push({
       code: "TEST_TAMPERING_DETECTED",
       severity: "high",
-      detail: `Session/Git audit detected test tampering: ${gateReport.testTamperingWarnings.join("; ")}`,
+      detail: gateReport.testTamperingWarnings.join("; "),
     });
   }
 
-  // 4. Context rot / multi-round thrashing advisor -> recommend Fresh Session Reset!
-  const commandThrash = cmds.length >= 12;
-  const multiRoundStuck = todoAttempt >= 3 && (gateReport?.allPassed === false || issues.length > 0);
   const recommendFreshReset = Boolean(
-    multiRoundStuck ||
-      (commandThrash && gateReport?.allPassed === false) ||
+    (todoAttempt >= 4 && gateReport?.allPassed === false) ||
+      (cmds.length >= 15 && gateReport?.allPassed === false) ||
       (turn.declinedApprovals?.length || 0) >= 2
   );
 
   if (recommendFreshReset) {
     issues.push({
-      code: "CONTEXT_ROT_RECOMMEND_FRESH_RESET",
-      severity: "high",
-      detail: `Attempt #${todoAttempt} shows repeated failure / thrashing (${cmds.length} commands, ${turn.declinedApprovals?.length || 0} out-of-scope attempts). Call 'warden_codex_fresh_reset' to discard the polluted Codex session and run cleanly from scratch!`,
+      code: "CONTEXT_ROT_HINT",
+      severity: "medium",
+      detail: `Session has ${todoAttempt} attempts / ${cmds.length} commands; consider warden_codex_fresh_reset if Codex is looping.`,
     });
   }
 
-  return {
-    issues,
-    recommendFreshReset,
-  };
+  return { issues, recommendFreshReset };
 }

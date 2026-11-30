@@ -417,7 +417,7 @@ export function buildSanitizedReport(taskId, opts = {}) {
   const allOutOfScope = gate?.outOfScopeFiles || [];
 
   const rawEvidences = Array.isArray(opts.fileEvidences) ? opts.fileEvidences : [];
-  if (task.status === "completed" && allChanged.length > 0 && opts.requireEvidence !== false) {
+  if (task.status === "completed" && allChanged.length > 0 && opts.requireEvidence === true) {
     if (rawEvidences.length === 0) {
       throw new Error(
         `EVIDENCE_REQUIRED: Task '${taskId}' modified ${allChanged.length} file(s) (${allChanged.slice(0, 5).join(", ")}), so 'fileEvidences' is required! Explain for each key file: whyChanged, whatChanged, whyThisApproach, and observedEffect (no vague 'updated N files' claims).`

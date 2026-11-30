@@ -361,10 +361,7 @@ export class DirectApiProfileConnection {
 
   _initThreadRecord(threadId, { cwd, model, sandbox = "workspace-write", allowedDirs = [], developerInstructions = null }) {
     const resolvedCwd = assertSafeTaskCwd(cwd);
-    const sysPrompt = [
-      developerInstructions || "You are a precise coding worker.",
-      "CRITICAL REPORTING REQUIREMENT: When finishing, explain clearly for EVERY modified file: (1) WHY it needed changing, (2) WHAT exact logic changed, (3) WHY this approach was chosen, and (4) WHAT verification command you ran and its observed output.",
-    ].join("\n\n");
+    const sysPrompt = developerInstructions || "You are a concise, accurate software engineering assistant.";
     this.threads.set(threadId, {
       cwd: resolvedCwd,
       model: model || this.profile.model,

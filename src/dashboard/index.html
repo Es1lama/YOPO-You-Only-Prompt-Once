@@ -820,7 +820,7 @@
     function renderReports(reports) {
       const box = document.getElementById("reports-list");
       if (!reports || reports.length === 0) {
-        box.innerHTML = `<div class="card"><span class="muted">当前选中任务尚未生成最终四要素交付报告（在左侧选中已完成任务即可展示）。</span></div>`;
+        box.innerHTML = `<div class="card"><span class="muted">当前选中任务尚未生成交付报告（在左侧选中已完成任务即可展示）。</span></div>`;
         return;
       }
       box.innerHTML = reports.map((r) => `
@@ -830,6 +830,7 @@
             <span class="badge ${r.gates?.allPassed ? "normal" : "isolated"}">${esc(r.gates?.summary || "")}</span>
           </h3>
           <p style="font-size:13px">${esc(r.wardenSummary)}</p>
+          ${r.changedFiles?.length ? `<div class="muted mono" style="margin-top:6px">改动文件 (${r.totalChangedFiles ?? r.changedFiles.length}): ${esc(r.changedFiles.join(", "))}</div>` : ""}
           ${(r.fileEvidences || []).map((ev) => `
             <div class="card" style="background:#162033;margin-top:10px">
               <h3>

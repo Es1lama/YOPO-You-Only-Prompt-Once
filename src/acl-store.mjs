@@ -30,6 +30,7 @@ export const WARDEN_MCP_TOOLS = new Set([
   "warden_list_models",
   "warden_task_status",
   "warden_codex_dispatch",
+  "warden_codex_followup",
   "warden_codex_wait",
   "warden_read_session_log",
   "warden_codex_fresh_reset",

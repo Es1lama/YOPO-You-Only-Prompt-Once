@@ -190,6 +190,7 @@ function maybeBindWardenTask(entry, toolName, args) {
     lower.startsWith("yopo-warden") || lower.startsWith("mcp__yopo-warden");
   const bindableTools = new Set([
     "warden_codex_dispatch",
+    "warden_codex_followup",
     "warden_task_status",
     "warden_read_session_log",
     "warden_codex_fresh_reset",

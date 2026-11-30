@@ -92,7 +92,7 @@ const TOOLS = [
   {
     name: "warden_codex_dispatch",
     description:
-      "Claim the single active/next Todo item and dispatch an instruction to Codex (or Direct API worker). Automatically injects any pending human notes from the Web Dashboard and pitfalls from prior session resets.",
+      "Claim the active/next Todo item and send a clean, direct coding instruction to Codex.",
     inputSchema: {
       type: "object",
       required: ["taskId", "instruction"],
@@ -107,9 +107,23 @@ const TOOLS = [
     },
   },
   {
+    name: "warden_codex_followup",
+    description:
+      "Ask Codex a direct follow-up question in the active session (just like a human tech lead probing a vague claim, edge case, or design choice) and get its reply without resetting Todo attempts or adding prompt boilerplate.",
+    inputSchema: {
+      type: "object",
+      required: ["taskId", "question"],
+      properties: {
+        taskId: { type: "string" },
+        question: { type: "string", description: "Direct question or clarification request for Codex." },
+        timeoutSec: { type: "number" },
+      },
+    },
+  },
+  {
     name: "warden_codex_wait",
     description:
-      "Wait reactively for the active turn to finish or stall. Records the full Codex Session Log, runs deterministic gates, and performs Session-Log vs Verbal-Claim anti-deception cross-examination.",
+      "Wait for the active Codex turn to finish, run deterministic gates, and return a concise result.",
     inputSchema: {
       type: "object",
       required: ["taskId"],
@@ -125,14 +139,14 @@ const TOOLS = [
   {
     name: "warden_read_session_log",
     description:
-      "Read Codex's real recorded Session Log (reasoning summaries, exact commands & outputs, file patches, blocked edits, plans) to verify whether Codex is telling the truth without reading raw project source files.",
+      "On-demand spot-check: read recent compact turn logs (commands run, exit codes, files edited) only when Codex's reply looks suspicious or incomplete.",
     inputSchema: {
       type: "object",
       required: ["taskId"],
       properties: {
         taskId: { type: "string" },
         turnId: { type: "string", description: "Optional specific turnId to inspect." },
-        limit: { type: "number", description: "Max recent turns to return (default: 5)." },
+        limit: { type: "number", description: "Max recent turns to return (default: 3)." },
       },
     },
   },
@@ -211,26 +225,25 @@ const TOOLS = [
   {
     name: "warden_emit_report",
     description:
-      "Emit the human-verifiable 4-part evidence delivery report (`yopo-warden.delivery-report.v2`). Requires `fileEvidences` explaining WHY each file changed, WHAT concrete logic changed, WHY this approach was chosen, and OBSERVED verification effect.",
+      "Emit a concise, sanitized delivery report (`yopo-warden.delivery-report.v2`) back to the Parent Agent.",
     inputSchema: {
       type: "object",
       required: ["taskId", "summary"],
       properties: {
         taskId: { type: "string" },
-        summary: { type: "string", description: "Overall factual engineering summary." },
+        summary: { type: "string", description: "Concise factual summary of what was accomplished and verified." },
         fileEvidences: {
           type: "array",
-          description: "Required when files were modified: concrete 4-part human-verifiable evidence per file.",
+          description: "Optional per-file notes if needed.",
           items: {
             type: "object",
-            required: ["file", "whyChanged", "whatChanged", "whyThisApproach", "observedEffect"],
             properties: {
               file: { type: "string" },
-              whyChanged: { type: "string", description: "为什么要改这个文件（原问题/缺口在哪）" },
-              whatChanged: { type: "string", description: "具体改了什么细节（具体函数/逻辑变更，禁只报行数）" },
-              whyThisApproach: { type: "string", description: "为什么要这么改（设计依据与取舍）" },
-              observedEffect: { type: "string", description: "改完后的真实运行效果与验证输出证据" },
-              sessionTurnId: { type: "string", description: "Optional turnId anchor in Session Log." },
+              whyChanged: { type: "string" },
+              whatChanged: { type: "string" },
+              whyThisApproach: { type: "string" },
+              observedEffect: { type: "string" },
+              sessionTurnId: { type: "string" },
             },
           },
         },
@@ -244,16 +257,10 @@ const TOOLS = [
 ];
 
 function buildCodexDeveloperInstructions(task) {
-  const scopeText =
-    task.allowedDirs.length > 0
-      ? `STRICT FILE SCOPE: You may ONLY modify files matching: ${task.allowedDirs.join(", ")}. Never touch files outside this scope. Never run git commit. Never delete test files or add skip markers to fake passing tests.`
-      : "Never run git commit, delete tests, or modify unrelated files.";
-  return [
-    "You are a focused implementation worker supervised by a YOPO Warden that audits your full Session Log.",
-    scopeText,
-    "ANTI-DECEPTION RULE: Vague 5-line summaries like 'Modified 3 files, added 80 lines, tests pass' will be AUTOMATICALLY REJECTED.",
-    "In your final reply, for EVERY modified file you MUST concretely state: (1) WHY that file needed changing, (2) WHAT specific functions/states/logic changed, (3) WHY you chose that approach, and (4) WHAT exact command you ran and its observed output.",
-  ].join("\n");
+  if (task.allowedDirs.length > 0) {
+    return `Modify files only within: ${task.allowedDirs.join(", ")}. Do not run git commit.`;
+  }
+  return null;
 }
 
 function resolveEffectiveProfileForTask(task) {
@@ -378,40 +385,16 @@ async function handleToolCall(name, args = {}) {
       const preChanges = await inspectGitChanges(task.cwd, task.gitBaseline);
       const humanNotes = consumeHumanNotes(task.id);
       const pitfalls = preview.todo.pitfallsToAvoid || [];
-      const nextAttempt = preview.todo.attempts + 1;
 
-      const sections = [
-        `[ACTIVE TODO ${preview.todo.id} — Attempt #${nextAttempt}${preview.todo.sessionResets ? ` (Clean-Slate Session #${preview.todo.sessionResets + 1})` : ""}]`,
-        `Title: ${preview.todo.title}`,
-        `Acceptance Criteria: ${preview.todo.criteria}`,
-        task.allowedDirs.length > 0 ? `Allowed Paths: ${task.allowedDirs.join(", ")}` : null,
-      ];
-
+      const sections = [`[Todo ${preview.todo.id}] ${preview.todo.title}`];
       if (pitfalls.length > 0) {
-        sections.push(
-          "",
-          "CRITICAL PITFALLS FROM PRIOR DISCARDED SESSIONS (DO NOT REPEAT):",
-          ...pitfalls.map((p, idx) => `  ${idx + 1}. ${p}`)
-        );
+        sections.push("", "Avoid repeating:", ...pitfalls.map((p) => `- ${p}`));
       }
-
       if (humanNotes.length > 0) {
-        sections.push(
-          "",
-          "DIRECT USER NOTES FROM DASHBOARD (HIGHEST PRIORITY):",
-          ...humanNotes.map((n) => `  - [${n.ts}] ${n.text}`)
-        );
+        sections.push("", "User note:", ...humanNotes.map((n) => `- ${n.text}`));
       }
-
-      sections.push(
-        "",
-        "Instruction:",
-        args.instruction,
-        "",
-        "Required Report Format: For every modified file, explicitly state (1) Why changed, (2) Exact logic changed, (3) Why this approach, (4) Observed verification command & output."
-      );
-
-      const fullPrompt = sections.filter((x) => x !== null).join("\n");
+      sections.push("", args.instruction);
+      const fullPrompt = sections.join("\n");
 
       const turn = await conn.startTurn({
         threadId: task.codexThreadId,
@@ -444,6 +427,85 @@ async function handleToolCall(name, args = {}) {
         profile: effectiveProfile,
         threadId: claimed.task.codexThreadId,
         turnId: turn.turnId,
+      };
+    }
+
+    case "warden_codex_followup": {
+      const task = loadTask(args.taskId);
+      if (!task.codexThreadId) {
+        throw new Error(`Task '${task.id}' has no active Codex session to follow up on. Call warden_codex_dispatch first.`);
+      }
+      const conn = pool.get(task.profile);
+      if (!conn.threadMeta.has(task.codexThreadId)) {
+        await conn.resumeThread({
+          threadId: task.codexThreadId,
+          cwd: task.cwd,
+          sandbox: task.sandbox || "workspace-write",
+          allowedDirs: task.allowedDirs,
+          developerInstructions: buildCodexDeveloperInstructions(task),
+        });
+      }
+      const started = await conn.startTurn({
+        threadId: task.codexThreadId,
+        text: args.question,
+        cwd: task.cwd,
+        model: task.model || undefined,
+        effort: task.effort || undefined,
+        sandbox: task.sandbox || "workspace-write",
+        allowedDirs: task.allowedDirs,
+      });
+      task.activeTurnId = started.turnId;
+      saveTask(task);
+
+      const turn = await conn.waitForTurn({
+        threadId: task.codexThreadId,
+        turnId: started.turnId,
+        timeoutSec: args.timeoutSec ?? 180,
+        stallTimeoutSec: args.timeoutSec ?? 120,
+      });
+
+      let gateSummary = null;
+      if (turn.status === "completed" && (turn.fileChanges?.length || 0) > 0) {
+        const sib = getSiblingScopeContext(task, turn);
+        const gateReport = await runDeterministicGates({
+          cwd: task.cwd,
+          allowedDirs: task.allowedDirs,
+          peerAllowedDirs: sib.peerAllowedDirs,
+          selfTouchedPaths: sib.selfTouchedPaths,
+          gateCommands: task.gateCommands,
+          enableCharterChecks: task.enableCharterChecks,
+          gitBaseline: task.gitBaseline,
+        });
+        attachGateReport(task.id, gateReport);
+        gateSummary = { allPassed: gateReport.allPassed, summary: gateReport.summary };
+      }
+
+      const codexReply = sanitizeCodexProseForWarden(turn.finalMessage, 2500);
+      if (turn.status !== "stalled" && turn.status !== "wait_timeout") {
+        appendSessionTurnLog(task.id, {
+          taskId: task.id,
+          todoId: task.activeTodoId,
+          type: "followup",
+          profile: task.profile,
+          threadId: task.codexThreadId,
+          turnId: turn.turnId,
+          status: turn.status,
+          commands: turn.commands || [],
+          fileChanges: turn.fileChanges || [],
+          codexMessage: codexReply,
+          gateSummary: gateSummary?.summary || null,
+          gateAllPassed: gateSummary?.allPassed ?? null,
+        });
+      }
+
+      return {
+        taskId: task.id,
+        turnId: turn.turnId,
+        status: turn.status,
+        codexReply,
+        filesChanged: turn.fileChanges?.length || 0,
+        commandsRun: turn.commands?.length || 0,
+        gates: gateSummary,
       };
     }
 
@@ -502,9 +564,9 @@ async function handleToolCall(name, args = {}) {
         expectCodeChanges,
       });
       const failureModes = [...baseFlags, ...sessionAudit.issues];
-      const codexMessage = sanitizeCodexProseForWarden(turn.finalMessage, 4000);
+      const codexMessage = sanitizeCodexProseForWarden(turn.finalMessage, 2500);
 
-      // Persist full Session Log entry for Warden (`warden_read_session_log`) & Web Dashboard!
+      // Persist compact turn log for on-demand spot-checks (`warden_read_session_log`) & Web Dashboard
       if (turn.status !== "stalled" && turn.status !== "wait_timeout") {
         appendSessionTurnLog(task.id, {
           taskId: task.id,
@@ -516,15 +578,9 @@ async function handleToolCall(name, args = {}) {
           status: turn.status,
           durationMs: turn.completedAt && turn.startedAt ? turn.completedAt - turn.startedAt : null,
           reasoningLog: turn.reasoningLog || [],
-          planUpdates: turn.planUpdates || [],
-          diffStatSummary: turn.diffStatSummary || null,
           commands: turn.commands || [],
           fileChanges: turn.fileChanges || [],
-          declinedApprovals: turn.declinedApprovals || [],
-          sessionEvents: turn.sessionEvents || [],
           codexMessage,
-          failureModes,
-          recommendFreshReset: sessionAudit.recommendFreshReset,
           gateSummary: gateReport?.summary || null,
           gateAllPassed: gateReport?.allPassed ?? null,
         });
@@ -547,6 +603,16 @@ async function handleToolCall(name, args = {}) {
         gateAllPassed: gateReport?.allPassed ?? null,
       });
 
+      const slimGate = gateReport
+        ? {
+            allPassed: gateReport.allPassed,
+            summary: gateReport.summary,
+            changedFiles: gateReport.changedFiles.slice(0, 25),
+            outOfScopeFiles: gateReport.outOfScopeFiles.slice(0, 25),
+            failedChecks: (gateReport.checks || []).filter((c) => !c.ok),
+          }
+        : null;
+
       return {
         taskId: task.id,
         todoId: task.activeTodoId,
@@ -556,17 +622,14 @@ async function handleToolCall(name, args = {}) {
         status: turn.status,
         error: turn.error || null,
         codexMessage,
-        sessionLogDigest: {
-          reasoningSteps: (turn.reasoningLog || []).length,
-          reasoningPreview: (turn.reasoningLog || []).slice(-3),
-          commandsExecuted: (turn.commands || []).slice(-20),
-          filesTouchedInLog: (turn.fileChanges || []).slice(-50),
-          diffStatSummary: turn.diffStatSummary || null,
-          declinedOutOfScopeEdits: turn.declinedApprovals || [],
+        stats: {
+          filesChanged: turn.fileChanges?.length || 0,
+          commandsRun: turn.commands?.length || 0,
+          declinedOutOfScopeCount: (turn.declinedApprovals || []).length,
         },
         failureModes,
         recommendFreshReset: sessionAudit.recommendFreshReset,
-        gateReport,
+        gateReport: slimGate,
       };
     }
 

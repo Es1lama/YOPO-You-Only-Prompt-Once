@@ -1,87 +1,29 @@
-# YOPO Warden (`yopo-warden` v1.0)
+# YOPO Warden (`yopo-warden`)
 
-**An Antigravity-native, human-verifiable evolution of [YOPO (You Only Prompt Once)](https://github.com/Es1lama/YOPO-You-Only-Prompt-Once)**: a zero-dependency three-layer Codex supervision plugin with a **local Web Dashboard (`http://127.0.0.1:18990`)**, **per-agent autonomous isolation**, **3 macOS Codex connection modes**, **Session Log anti-deception cross-examination**, **clean-slate session resets**, and **4-part causal evidence reports**.
-
----
-
-## Core Capabilities
-
-1. **Per-Agent Autonomous Config + Local Port Web Dashboard (`http://127.0.0.1:18990`)**
-   - Every individual agent (`conversationId`) across **Single Agent**, **Multiple Subagents (`invoke_subagent`)**, **Python Workflows (`run_workflow`)**, and **`/swarm` (`/teamwork`)** appears in the local Chinese Web Dashboard and can be independently set to:
-     - `ISOLATED`: Pure Codex supervisor — physically blocked from reading project source files so unfinished code never pollutes its judgment, while inspecting Codex's Session Log.
-     - `READ_ONLY`: Allowed to read specific directories/globs (with optional auto-expiring TTL), no write/shell access.
-     - `UNRESTRICTED`: Ordinary full-access Gemini/Antigravity agent.
-   - Ships a built-in `agents/codex-warden.md` agent out of the box.
-
-2. **All 3 macOS Connection Modes**
-   - **Mode 1 — Direct API (`direct_api`)**: Built-in OpenAI-compatible tool-calling worker inside Antigravity (`add-direct`) — works even without local `codex` CLI login.
-   - **Mode 2 — Upstream Relay + Local Codex (`upstream_codex`)**: Injects your upstream/relay API (e.g., local `sub2api` on `http://localhost:8080/v1` or official API) into an isolated `config.toml` driving `codex app-server --stdio` (`add-upstream`) without touching `~/.codex`.
-   - **Mode 3 — Mac Multi-Account Persistent Homes (`local_account`)**: One-click generation of 5 isolated `CODEX_HOME` slots (`~/.yopo-warden/profiles/account-1..5` + default `~/.codex`) with copy-paste `CODEX_HOME=... codex login` commands and live `doctor` checks (`init-five`, `add-account`).
-
-3. **Session Log Cross-Examination + 4-Part Causal Evidence (`delivery-report.v2`)**
-   - Even while source-isolated, `codex-warden` calls `warden_read_session_log` to inspect every command Codex actually ran, exit codes, changed files, and reasoning summaries.
-   - Automatically flags vague 5–6 line bragging (`VAGUE_SUMMARY_DECEPTION`), false test claims (`CLAIM_CONTRADICTS_SESSION_LOG`), and deleted/skipped tests (`TEST_TAMPERING_DETECTED`).
-   - Requires **4 causal fields per changed file** before emitting a completed report: `whyChanged` (原问题), `whatChanged` (具体改动细节), `whyThisApproach` (为什么这么改), and `observedEffect` (真实运行验证结果).
-
-4. **Clean-Slate Fresh Session Reset (`warden_codex_fresh_reset`)**
-   - Never gives up prematurely at 3 failed rounds. Whenever long session history causes Codex to loop or run wild, `warden_codex_fresh_reset` (or the 1-click **"🧹 丢弃旧上下文·开全新 Session 重试"** button in the Dashboard) archives the polluted thread, carries forward concise `pitfallsToAvoid` + any human dashboard notes, optionally reverts uncommitted mess in `allowedDirs`, and starts a **brand-new zero-history Codex session**.
+让 Antigravity 像真人技术负责人一样监督本机多账号或 API 的 Codex 干活：**主控 Agent 保持极简上下文，隔离的 `codex-warden` 子代理代替你与 Codex 对话、追问可疑回答、抽查执行记录、并在上下文变乱时一键重开干净会话。**
 
 ---
 
-## Quick Start
+## 日常怎么用？（一句话即可，无需长提示词）
 
-### 1. Validate, Install & Launch the Local Web Dashboard
+安装启用插件后，直接在对话里自然交代任务即可：
 
-```bash
-agy plugin validate --strict .
-agy plugin install .
+- **单模块交给 Codex**：
+  > `把 internal/mod_auth 的登录鉴权和单测交给 codex-warden 做完`
+- **多模块并发 / Teamwork 混合协作**：
+  > `/swarm 把这四个模块分给 codex 并发写完，再用 gemini 做跨模块 review`
 
-PLUGIN_DIR=~/.gemini/config/plugins/yopo-warden
-node "$PLUGIN_DIR/bin/yopo-dashboard.mjs" start
-# Open http://127.0.0.1:18990 in your browser!
-```
+主 Agent 会自动在后台建好任务门禁、分配 `slot-1` ~ `slot-4` 槽位并派发 `codex-warden`，你不需要复制粘贴任何长篇规则。
 
-### 2. Configure Any of the 3 macOS Connection Modes (CLI or Web Dashboard)
+---
 
-```bash
-# Mode 3: Initialize 5 persistent Mac multi-account slots (account-1 .. account-5)
-node "$PLUGIN_DIR/bin/yopo-profiles.mjs" init-five --model gpt-6.1-terra
+## 核心机制（轻量、不绑手脚）
 
-# Mode 2: Register an upstream relay (e.g. local sub2api) driving local codex CLI
-node "$PLUGIN_DIR/bin/yopo-profiles.mjs" add-upstream relay-codex \
-  --base-url http://127.0.0.1:8080/v1 --api-key-env SUB2API_KEY --model gpt-5.4
-
-# Mode 1: Register a pure Direct API worker (no local codex CLI required)
-node "$PLUGIN_DIR/bin/yopo-profiles.mjs" add-direct direct-api-1 \
-  --base-url http://127.0.0.1:8080/v1 --api-key-env SUB2API_KEY --model gpt-5.4
-
-# Health-check profiles
-node "$PLUGIN_DIR/bin/yopo-profiles.mjs" doctor
-```
-
-### 3. Author a Task & Configure Per-Agent Autonomy
-
-```bash
-node "$PLUGIN_DIR/bin/yopo-task.mjs" create \
-  --id "m4-ledger" \
-  --goal "Implement double-entry ledger" \
-  --cwd "/path/to/repo" \
-  --profile "default" \
-  --model "gpt-6.1-terra" \
-  --allowed "backend/internal/mod_finance/**" \
-  --gate "go test ./internal/mod_finance/..." \
-  --todo "Implement ledger posting" \
-  --todo "Add unit tests"
-
-# Toggle any agent's autonomy mode & bound profile
-node "$PLUGIN_DIR/bin/yopo-acl.mjs" config <convId> --mode ISOLATED --profile account-1
-node "$PLUGIN_DIR/bin/yopo-acl.mjs" grant  <convId> --paths "backend/internal/mod_finance/**" --ttl 10m
-node "$PLUGIN_DIR/bin/yopo-acl.mjs" lock   <convId>
-node "$PLUGIN_DIR/bin/yopo-acl.mjs" status --all
-```
-
-### 4. Run Automated Regression Suite
-
-```bash
-npm test
-```
+1. **代替你追问，而不是机械填表**
+   - 给 Codex 的指令保持原汁原味的简短技术描述，不塞格式八股文，不降低模型智商。
+   - `codex-warden` 读 Codex 的回复：干得扎实且门禁全绿就直接过；一旦觉得它在敷衍、避重就轻或漏了边界，直接用 `warden_codex_followup` 在同一会话里追问它，或按需用 `warden_read_session_log` 抽查它实际跑过的命令。
+2. **上下文缠绕时干净重开（`warden_codex_fresh_reset`）**
+   - 当多轮修改导致上下文太长、Codex 开始原地打转时，丢掉旧会话、只带一两句避坑总结开零历史新会话继续。
+3. **每个 Agent 独立开关 + 本地控制台（`http://127.0.0.1:18990`）**
+   - 控制台启动：`node ~/.gemini/config/plugins/yopo-warden/bin/yopo-dashboard.mjs start`
+   - 支持单 Agent、多子代理、`run_workflow`、`/swarm`；每个 Agent 可独立设为禁读源码监工（`ISOLATED`）、指定目录只读（`READ_ONLY`）或普通无限制（`UNRESTRICTED`），并绑定 Mac 三种接入方式（多账号 `CODEX_HOME`、上游中转 API 进 Codex、或直连 API）。

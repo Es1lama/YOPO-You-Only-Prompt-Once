@@ -15,6 +15,7 @@ import {
   grantParentWaiver,
 } from "../src/task-store.mjs";
 import { captureGitBaseline } from "../src/gate-runner.mjs";
+import { assertSafeTaskCwd } from "../src/paths.mjs";
 
 function printHelp() {
   console.log(`yopo-task — Parent/Human-only task contract & gate waiver CLI
@@ -111,7 +112,7 @@ async function main() {
       .filter(Boolean);
     const gateCommands = (flags.gate || []).map((s) => String(s).trim()).filter(Boolean);
     const todos = (flags.todo || []).map((s) => String(s).trim()).filter(Boolean);
-    const resolvedCwd = path.resolve(flags.cwd);
+    const resolvedCwd = assertSafeTaskCwd(path.resolve(flags.cwd));
     const gitBaseline = await captureGitBaseline(resolvedCwd);
 
     const task = createTask({

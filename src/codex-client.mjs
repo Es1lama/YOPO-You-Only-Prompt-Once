@@ -4,6 +4,7 @@ import readline from "node:readline";
 import path from "node:path";
 import { buildCodexSpawnConfig, getProfile } from "./profile-store.mjs";
 import { assertSafeTaskCwd, matchesAllowedPath, resolveSafePath } from "./paths.mjs";
+import { DirectApiProfileConnection } from "./direct-api-worker.mjs";
 
 const RETRACTION_PATTERNS = [
   /全部撤回/,
@@ -15,15 +16,14 @@ const RETRACTION_PATTERNS = [
 const ABUSE_TOOL_PATTERNS = [/computer[_-]?use/i, /screenshot/i, /desktop_click/i];
 
 /**
- * Strips oversized fenced code blocks (>15 lines) and masks common secret tokens
- * from Codex replies before handing them to Layer 2 Warden, preventing raw source-code
- * dumps and reducing context pollution.
+ * Strips oversized raw source dumps (>25 lines) and masks secret keys while preserving
+ * Codex's causal explanations and verification snippets for Warden cross-examination.
  */
-export function sanitizeCodexProseForWarden(text, maxChars = 3200) {
+export function sanitizeCodexProseForWarden(text, maxChars = 4000) {
   let cleaned = String(text || "").trim();
   cleaned = cleaned.replace(/```[^\n]*\n([\s\S]*?)```/g, (full, body) => {
     const lineCount = body.split("\n").length;
-    if (lineCount > 15) {
+    if (lineCount > 25) {
       return `[CODE_BLOCK_REDACTED: ${lineCount} lines stripped to preserve Warden file isolation]`;
     }
     return full;
@@ -36,9 +36,6 @@ export function sanitizeCodexProseForWarden(text, maxChars = 3200) {
   return `${cleaned.slice(0, maxChars)}\n...[truncated ${cleaned.length - maxChars} chars]`;
 }
 
-/**
- * YOPO Failure-Mode Detector (precision-tuned to avoid false positives).
- */
 export function detectFailureModes(turnEvidence, opts = {}) {
   const flags = [];
   const msg = String(turnEvidence.finalMessage || "").trim();
@@ -56,7 +53,7 @@ export function detectFailureModes(turnEvidence, opts = {}) {
     flags.push({
       code: "TURN_STALLED",
       severity: "high",
-      detail: "Codex produced no activity before the stall watchdog fired. Steer or interrupt it.",
+      detail: "Codex produced no activity before the stall watchdog fired. Steer, interrupt, or fresh-reset it.",
     });
     return flags;
   }
@@ -69,7 +66,6 @@ export function detectFailureModes(turnEvidence, opts = {}) {
     });
   }
 
-  // Per-turn changed count (NOT cumulative repo dirty files across prior Todos)
   const turnFilesCount =
     (turnEvidence.fileChanges?.length || 0) + (opts.turnFileDeltaCount || 0);
   if (opts.expectCodeChanges && turnFilesCount === 0 && msg.length < 300) {
@@ -90,7 +86,6 @@ export function detectFailureModes(turnEvidence, opts = {}) {
     });
   }
 
-  // Only flag FAILED_COMMANDS if the final command failed (avoid flagging normal TDD red->green or grep exit 1)
   const cmds = turnEvidence.commands || [];
   const lastCmd = cmds.length > 0 ? cmds[cmds.length - 1] : null;
   if (lastCmd && typeof lastCmd.exitCode === "number" && lastCmd.exitCode !== 0 && opts.gatesAllPassed === false) {
@@ -116,10 +111,6 @@ function resolveCodexBinary() {
   return process.env.YOPO_CODEX_BIN || process.env.CODEX_BIN || "codex";
 }
 
-/**
- * Computes concrete `writableRoots` for Codex's `WorkspaceWriteSandboxPolicy`
- * from `allowedDirs` whenever entries resolve to concrete directories.
- */
 function deriveWritableRoots(cwd, allowedDirs = []) {
   if (!Array.isArray(allowedDirs) || allowedDirs.length === 0) return [];
   const roots = new Set();
@@ -141,9 +132,6 @@ function deriveWritableRoots(cwd, allowedDirs = []) {
   return [...roots];
 }
 
-/**
- * Manages a resilient persistent `codex app-server --stdio` JSON-RPC 2.0 session per Codex profile.
- */
 export class CodexProfileConnection {
   constructor(profileName) {
     const p = getProfile(profileName);
@@ -152,13 +140,15 @@ export class CodexProfileConnection {
     this.proc = null;
     this.rl = null;
     this.nextId = 1;
-    this.pending = new Map(); // id -> { resolve, reject, timer }
-    this.turns = new Map(); // `${threadId}:${turnId}` -> turnState
-    this.turnOrder = []; // LRU eviction order
-    this.activeTurnByThread = new Map(); // threadId -> turnId
-    this.waiters = new Map(); // `${threadId}:${turnId}` -> Set<{ resolve, timer }>
-    this.threadMeta = new Map(); // threadId -> { cwd, allowedDirs, sandbox, developerInstructions }
-    this.itemPathsById = new Map(); // itemId -> string[] (populated from v2 `item/started`)
+    this.pending = new Map();
+    this.turns = new Map();
+    this.turnOrder = [];
+    this.activeTurnByThread = new Map();
+    this.waiters = new Map();
+    this.threadMeta = new Map();
+    this.itemPathsById = new Map();
+    this.cmdOutByItemId = new Map();
+    this.reasoningByItemId = new Map();
     this.initialized = false;
     this.initPromise = null;
     this.stderrTail = [];
@@ -188,7 +178,6 @@ export class CodexProfileConnection {
     });
     this.proc = child;
 
-    // Prevent uncaught EPIPE / ENOENT crashes from tearing down the shared MCP server
     child.stdin.on("error", () => {});
     child.on("error", (err) => {
       if (this.proc !== child) return;
@@ -215,7 +204,7 @@ export class CodexProfileConnection {
       const res = await this.request(
         "initialize",
         {
-          clientInfo: { name: "yopo-warden", version: "0.2.0" },
+          clientInfo: { name: "yopo-warden", version: "1.0.0" },
           capabilities: { experimentalApi: true },
         },
         15_000
@@ -255,19 +244,21 @@ export class CodexProfileConnection {
           status: "disconnected",
           error: err.message,
           finalMessage: "",
+          reasoningLog: [],
           commands: [],
           fileChanges: [],
           toolCalls: [],
           declinedApprovals: [],
+          sessionEvents: [],
         });
       }
     }
     this.waiters.clear();
-
-    // Clear loaded-thread cache so post-crash dispatches properly call `thread/resume`
     this.threadMeta.clear();
     this.activeTurnByThread.clear();
     this.itemPathsById.clear();
+    this.cmdOutByItemId.clear();
+    this.reasoningByItemId.clear();
     try {
       this.rl?.close();
     } catch {
@@ -349,15 +340,18 @@ export class CodexProfileConnection {
         completedAt: null,
         agentChunks: [],
         finalMessage: "",
+        reasoningLog: [],
+        planUpdates: [],
+        diffStatSummary: null,
         commands: [],
         fileChanges: [],
         toolCalls: [],
         declinedApprovals: [],
+        sessionEvents: [],
         error: null,
       };
       this.turns.set(key, t);
       this.turnOrder.push(key);
-      // Bounded memory: evict oldest completed turns beyond 50
       while (this.turnOrder.length > 50) {
         const oldestKey = this.turnOrder[0];
         const oldest = this.turns.get(oldestKey);
@@ -370,6 +364,16 @@ export class CodexProfileConnection {
     return t;
   }
 
+  _pushSessionEvent(turn, evt) {
+    turn.sessionEvents.push({
+      ts: new Date().toISOString(),
+      ...evt,
+    });
+    if (turn.sessionEvents.length > 120) {
+      turn.sessionEvents = turn.sessionEvents.slice(-120);
+    }
+  }
+
   _handleServerRequest(msg) {
     const { id, method, params = {} } = msg;
     const threadId = params.threadId || "";
@@ -377,7 +381,6 @@ export class CodexProfileConnection {
     const meta = this.threadMeta.get(threadId) || null;
     const turn = threadId && turnId ? this._getOrCreateTurn(threadId, turnId) : null;
 
-    // File change approval: resolve paths from v2 `item/started` cache OR legacy payload fields
     if (method === "item/fileChange/requestApproval" || method === "applyPatchApproval") {
       if (!meta) {
         this.replyToServerRequest(id, { decision: "decline" });
@@ -390,11 +393,12 @@ export class CodexProfileConnection {
           : [];
 
       if (meta.allowedDirs?.length > 0 && (outOfScope.length > 0 || changedPaths.length === 0)) {
+        const targets = outOfScope.length > 0 ? outOfScope : ["<unknown-path>"];
         if (turn) {
-          turn.declinedApprovals.push({
-            method,
-            outOfScope: outOfScope.length > 0 ? outOfScope : ["<unknown-path>"],
-            ts: Date.now(),
+          turn.declinedApprovals.push({ method, outOfScope: targets, ts: Date.now() });
+          this._pushSessionEvent(turn, {
+            type: "blocked_edit",
+            detail: `Declined out-of-scope fileChange on ${targets.join(", ")}`,
           });
         }
         this.replyToServerRequest(id, { decision: "decline" });
@@ -445,19 +449,65 @@ export class CodexProfileConnection {
 
     if (method === "turn/started" && threadId && params.turn?.id) {
       this.activeTurnByThread.set(threadId, params.turn.id);
-      this._getOrCreateTurn(threadId, params.turn.id);
+      const t = this._getOrCreateTurn(threadId, params.turn.id);
+      this._pushSessionEvent(t, { type: "turn_started", turnId: params.turn.id });
       return;
     }
 
     if (!threadId || !turnId) return;
     const turn = this._getOrCreateTurn(threadId, turnId);
 
-    // Track Codex 0.163.0 v2 `item/started` fileChange paths by itemId for approval validation
-    if (method === "item/started" && params.item?.type === "fileChange" && params.item.id) {
-      const pList = (params.item.changes || []).map((c) => c?.path).filter(Boolean);
-      if (pList.length > 0) {
-        this.itemPathsById.set(params.item.id, pList);
+    if (method === "item/started" && params.item) {
+      const it = params.item;
+      if (it.type === "fileChange" && it.id) {
+        const pList = (it.changes || []).map((c) => c?.path).filter(Boolean);
+        if (pList.length > 0) this.itemPathsById.set(it.id, pList);
+      } else if (it.type === "commandExecution" && it.id) {
+        this.cmdOutByItemId.set(it.id, []);
+        this._pushSessionEvent(turn, {
+          type: "command_start",
+          command: String(it.command || "").slice(0, 200),
+        });
       }
+      return;
+    }
+
+    // Capture Codex's live reasoning summaries into the Session Log!
+    if (method === "item/reasoning/summaryTextDelta" && typeof params.delta === "string") {
+      const itemId = params.itemId || "default";
+      const prev = this.reasoningByItemId.get(itemId) || "";
+      if (prev.length < 2400) {
+        this.reasoningByItemId.set(itemId, prev + params.delta);
+      }
+      return;
+    }
+
+    // Capture live command stdout/stderr snippets into the Session Log!
+    if (method === "item/commandExecution/outputDelta" && typeof params.delta === "string") {
+      const itemId = params.itemId || "";
+      const arr = this.cmdOutByItemId.get(itemId) || [];
+      arr.push(params.delta);
+      if (arr.join("").length > 2000) {
+        this.cmdOutByItemId.set(itemId, [arr.join("").slice(-1500)]);
+      } else {
+        this.cmdOutByItemId.set(itemId, arr);
+      }
+      return;
+    }
+
+    if (method === "turn/plan/updated" && Array.isArray(params.plan)) {
+      const summary = params.plan.map((p) => `${p.step}(${p.status})`).join(" -> ");
+      turn.planUpdates.push(summary.slice(0, 400));
+      this._pushSessionEvent(turn, { type: "plan_update", summary: summary.slice(0, 400) });
+      return;
+    }
+
+    if (method === "turn/diff/updated" && typeof params.diff === "string") {
+      const fileHeaders = params.diff
+        .split("\n")
+        .filter((l) => l.startsWith("+++ b/") || l.startsWith("--- a/"))
+        .slice(0, 30);
+      turn.diffStatSummary = `${params.diff.split("\n").length} diff lines (${fileHeaders.join(", ")})`;
       return;
     }
 
@@ -471,26 +521,58 @@ export class CodexProfileConnection {
     if (method === "item/completed" && params.item) {
       const item = params.item;
       if (item.id) this.itemPathsById.delete(item.id);
-      if (item.type === "agentMessage" && typeof item.text === "string") {
+
+      if (item.type === "reasoning") {
+        const rText =
+          this.reasoningByItemId.get(item.id) ||
+          (Array.isArray(item.summary)
+            ? item.summary.map((s) => (typeof s === "string" ? s : s?.text || "")).join(" ")
+            : "");
+        this.reasoningByItemId.delete(item.id);
+        if (rText.trim()) {
+          const cleanR = rText.trim().slice(0, 1000);
+          turn.reasoningLog.push(cleanR);
+          this._pushSessionEvent(turn, { type: "reasoning", summary: cleanR });
+        }
+      } else if (item.type === "agentMessage" && typeof item.text === "string") {
         turn.finalMessage = item.text;
+        this._pushSessionEvent(turn, {
+          type: "agent_message",
+          summary: item.text.slice(0, 1200),
+        });
       } else if (item.type === "commandExecution") {
-        turn.commands.push({
-          command: String(item.command || "").slice(0, 200),
+        const outTail = (
+          (this.cmdOutByItemId.get(item.id) || []).join("") ||
+          String(item.aggregatedOutput || "")
+        )
+          .trim()
+          .slice(-600);
+        this.cmdOutByItemId.delete(item.id);
+        const cmdRec = {
+          command: String(item.command || "").slice(0, 240),
           exitCode: item.exitCode ?? null,
           status: item.status || null,
-        });
+          outputSnippet: outTail,
+        };
+        turn.commands.push(cmdRec);
+        this._pushSessionEvent(turn, { type: "command_done", ...cmdRec });
       } else if (item.type === "fileChange") {
         const changes = Array.isArray(item.changes) ? item.changes : [];
         for (const ch of changes) {
           if (ch?.path) {
-            turn.fileChanges.push({ path: ch.path, kind: ch.kind?.type || ch.kind || "edit" });
+            const fc = {
+              path: ch.path,
+              kind: ch.kind?.type || ch.kind || "edit",
+              diffLines: typeof ch.diff === "string" ? ch.diff.split("\n").length : null,
+            };
+            turn.fileChanges.push(fc);
+            this._pushSessionEvent(turn, { type: "file_change", ...fc });
           }
         }
       } else if (item.type === "mcpToolCall" || item.type === "dynamicToolCall") {
-        turn.toolCalls.push({
-          name: item.tool || item.name || item.type,
-          status: item.status || null,
-        });
+        const tc = { name: item.tool || item.name || item.type, status: item.status || null };
+        turn.toolCalls.push(tc);
+        this._pushSessionEvent(turn, { type: "tool_call", ...tc });
       }
       return;
     }
@@ -501,12 +583,17 @@ export class CodexProfileConnection {
       if (!turn.finalMessage && turn.agentChunks.length > 0) {
         turn.finalMessage = turn.agentChunks.join("");
       }
-      turn.agentChunks = []; // release memory
+      turn.agentChunks = [];
       if (params.turn?.error) {
         turn.error = params.turn.error.message || JSON.stringify(params.turn.error);
       } else if (turn.status === "completed") {
-        turn.error = null; // clear transient retry errors if turn ultimately succeeded
+        turn.error = null;
       }
+      this._pushSessionEvent(turn, {
+        type: "turn_completed",
+        status: turn.status,
+        error: turn.error,
+      });
       this._wakeWaiters(threadId, turnId, turn);
       return;
     }
@@ -624,7 +711,8 @@ export class CodexProfileConnection {
     const turnId = res?.turn?.id || res?.turnId;
     if (turnId) {
       this.activeTurnByThread.set(threadId, turnId);
-      this._getOrCreateTurn(threadId, turnId);
+      const t = this._getOrCreateTurn(threadId, turnId);
+      this._pushSessionEvent(t, { type: "prompt_dispatched", summary: text.slice(0, 600) });
     }
     return { threadId, turnId };
   }
@@ -641,7 +729,10 @@ export class CodexProfileConnection {
       input: [{ type: "text", text }],
     });
     const current = this.turns.get(`${threadId}:${expectedTurnId}`);
-    if (current) current.lastActivityAt = Date.now();
+    if (current) {
+      current.lastActivityAt = Date.now();
+      this._pushSessionEvent(current, { type: "steer", summary: text.slice(0, 400) });
+    }
     return { threadId, turnId: res?.turnId || expectedTurnId, steered: true };
   }
 
@@ -681,7 +772,7 @@ export class CodexProfileConnection {
         const current = this.turns.get(key);
         if (!current) {
           cleanup();
-          resolve({ threadId, turnId: targetTurnId, status: "disconnected", commands: [], fileChanges: [], toolCalls: [], declinedApprovals: [] });
+          resolve({ threadId, turnId: targetTurnId, status: "disconnected", commands: [], fileChanges: [], toolCalls: [], declinedApprovals: [], sessionEvents: [] });
           return;
         }
         if (current.status !== "running") {
@@ -693,7 +784,6 @@ export class CodexProfileConnection {
         const idleMs = now - (current.lastActivityAt || startMs);
         if (idleMs >= stallMs) {
           cleanup();
-          // Return a snapshot WITHOUT mutating current.status so steer + subsequent wait still work!
           resolve({ ...current, status: "stalled" });
           return;
         }
@@ -742,6 +832,12 @@ export class CodexProfileConnection {
   }
 }
 
+/**
+ * Unified Connection Pool routing seamlessly across all 3 backend modes:
+ * - `local_account`  -> `CodexProfileConnection`
+ * - `upstream_codex` -> `CodexProfileConnection` (isolated config.toml)
+ * - `direct_api`     -> `DirectApiProfileConnection` (pure HTTP/HTTPS API worker)
+ */
 export class CodexConnectionPool {
   constructor() {
     this.connections = new Map();
@@ -750,8 +846,18 @@ export class CodexConnectionPool {
   get(profileName) {
     const resolved = getProfile(profileName);
     let conn = this.connections.get(resolved.name);
+    if (
+      conn &&
+      (conn.profile?.kind !== resolved.kind || conn.profile?.updatedAt !== resolved.updatedAt)
+    ) {
+      conn.close();
+      conn = null;
+    }
     if (!conn) {
-      conn = new CodexProfileConnection(resolved.name);
+      conn =
+        resolved.kind === "direct_api"
+          ? new DirectApiProfileConnection(resolved.name)
+          : new CodexProfileConnection(resolved.name);
       this.connections.set(resolved.name, conn);
     }
     return conn;

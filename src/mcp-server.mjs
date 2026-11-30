@@ -1,24 +1,22 @@
 #!/usr/bin/env node
 /**
- * YOPO Warden Stdio MCP Server (Zero External Dependencies, Hardened v2)
- *
- * SECURITY INVARIANTS:
- * 1. ACL grant/lock mutations are NOT exposed over MCP (parent-only `bin/yopo-acl.mjs`).
- * 2. Arbitrary shell `gateCommands`, `extraCommands`, and gate waivers are NOT accepted
- *    from MCP callers — they are strictly parent-authored via `bin/yopo-task.mjs`.
- * 3. `warden_run_gates` executes asynchronously so parallel wardens never freeze the
- *    shared MCP server event loop.
+ * YOPO Warden Stdio MCP Server (v1.0 — Session Log Audit, 4-Part Evidence & Fresh Session Reset)
  */
 
 import readline from "node:readline";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { listProfiles, getProfile } from "./profile-store.mjs";
 import {
   createTask,
   loadTask,
   saveTask,
   listTasks,
+  getSiblingScopeContext,
   resolveClaimableTodo,
   claimTodoItem,
+  consumeHumanNotes,
+  resetTaskCodexSession,
   attachGateReport,
   recordTodoVerdict,
   appendTurnRecord,
@@ -30,87 +28,60 @@ import {
   detectFailureModes,
   sanitizeCodexProseForWarden,
 } from "./codex-client.mjs";
-import { bindTaskToWarden } from "./acl-store.mjs";
+import {
+  appendSessionTurnLog,
+  readSessionTurnLogs,
+  auditClaimAgainstSessionLog,
+} from "./session-log.mjs";
+import { bindTaskToWarden, findAssignedProfileForTask } from "./acl-store.mjs";
+import { assertSafeTaskCwd, revertUncommittedInScope } from "./paths.mjs";
 
+const execFileAsync = promisify(execFile);
 const pool = new CodexConnectionPool();
-const turnPreFiles = new Map(); // `${taskId}:${turnId}` -> Set<string>
+const turnPreFiles = new Map();
 
 const TOOLS = [
   {
     name: "warden_list_profiles",
     description:
-      "List configured local CODEX_HOME and API Codex profiles available on this machine (secrets redacted).",
+      "List all configured Codex & API profiles (Mac multi-account CODEX_HOME slots, upstream API -> Codex, and Direct API workers).",
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "warden_list_models",
     description:
-      "Query live accessible Codex model IDs and supported reasoning efforts for a given profile via `codex app-server`.",
+      "Query live accessible model IDs and reasoning efforts for a given profile.",
     inputSchema: {
       type: "object",
       properties: {
-        profile: { type: "string", description: "Codex profile name (omit to use defaultProfile)." },
+        profile: { type: "string", description: "Profile name (omit for defaultProfile)." },
       },
     },
   },
   {
     name: "warden_task_create",
     description:
-      "Initialize a YOPO Warden task with immutable upstream Goal, serial Todo wall, allowedDirs boundary, and built-in charter checks. Note: custom shell gateCommands must be created by the Parent Agent via `bin/yopo-task.mjs create`.",
+      "Parent-only task creation (blocked for isolated codex-warden subagents; custom shell gateCommands require `bin/yopo-task.mjs create` or Web Dashboard).",
     inputSchema: {
       type: "object",
       required: ["goal", "cwd"],
       properties: {
-        taskId: { type: "string", description: "Optional explicit task ID (must not already exist)." },
-        goal: { type: "string", description: "Upstream immutable user/parent goal." },
-        cwd: { type: "string", description: "Target git repository or worktree directory." },
-        profile: { type: "string", description: "Codex profile name (omit for defaultProfile)." },
-        model: { type: "string", description: "Optional Codex model override." },
-        effort: {
-          type: "string",
-          description: "Optional reasoning effort (minimal|low|medium|high|xhigh|max).",
-        },
-        sandbox: {
-          type: "string",
-          enum: ["read-only", "workspace-write"],
-          description: "Codex sandbox mode (default: workspace-write).",
-        },
-        allowedDirs: {
-          type: "array",
-          items: { type: "string" },
-          description: "Directory/glob boundaries Codex is allowed to modify.",
-        },
-        enableCharterChecks: {
-          type: "boolean",
-          description: "Enable anti-bloat line limits, anti-trash filenames, and Go zero-cross-import checks (default: true).",
-        },
-        todos: {
-          type: "array",
-          items: {
-            oneOf: [
-              { type: "string" },
-              {
-                type: "object",
-                properties: {
-                  id: { type: "string" },
-                  title: { type: "string" },
-                  criteria: { type: "string" },
-                },
-              },
-            ],
-          },
-          description: "Ordered Todo wall items executed strictly one at a time.",
-        },
-        wardenConvId: {
-          type: "string",
-          description: "Auto-injected by warden-guard hook for Stop-hook gap-loop binding.",
-        },
+        taskId: { type: "string" },
+        goal: { type: "string" },
+        cwd: { type: "string" },
+        profile: { type: "string" },
+        model: { type: "string" },
+        effort: { type: "string" },
+        sandbox: { type: "string", enum: ["read-only", "workspace-write"] },
+        allowedDirs: { type: "array", items: { type: "string" } },
+        enableCharterChecks: { type: "boolean" },
+        todos: { type: "array", items: { oneOf: [{ type: "string" }, { type: "object" }] } },
       },
     },
   },
   {
     name: "warden_task_status",
-    description: "Inspect compact Goal, Todo wall progress, active Codex turn, and last gate summary.",
+    description: "Inspect Goal, Todo wall progress, active Codex session/turn, session reset history, and latest gate report.",
     inputSchema: {
       type: "object",
       properties: {
@@ -121,79 +92,109 @@ const TOOLS = [
   {
     name: "warden_codex_dispatch",
     description:
-      "Claim the single active/next Todo item on the Todo wall and dispatch a concrete, self-contained instruction to the assigned Codex profile via `codex app-server`.",
+      "Claim the single active/next Todo item and dispatch an instruction to Codex (or Direct API worker). Automatically injects any pending human notes from the Web Dashboard and pitfalls from prior session resets.",
     inputSchema: {
       type: "object",
       required: ["taskId", "instruction"],
       properties: {
         taskId: { type: "string" },
-        todoId: { type: "string", description: "Optional Todo ID (must match current in_progress item if one exists)." },
-        instruction: {
-          type: "string",
-          description: "Complete, unambiguous prompt for Codex covering ONLY the claimed Todo item.",
-        },
-        effort: { type: "string", description: "Optional per-turn reasoning effort override." },
-        model: { type: "string", description: "Optional per-turn model override." },
-        freshThread: { type: "boolean", description: "Force a new Codex thread instead of reusing task thread." },
+        todoId: { type: "string" },
+        instruction: { type: "string" },
+        effort: { type: "string" },
+        model: { type: "string" },
+        freshThread: { type: "boolean", description: "Start a brand-new zero-history Codex session." },
       },
     },
   },
   {
     name: "warden_codex_wait",
     description:
-      "Wait reactively for the active Codex turn to complete or hit the stall watchdog. Automatically runs deterministic gates on completion and runs YOPO failure-mode detection.",
+      "Wait reactively for the active turn to finish or stall. Records the full Codex Session Log, runs deterministic gates, and performs Session-Log vs Verbal-Claim anti-deception cross-examination.",
     inputSchema: {
       type: "object",
       required: ["taskId"],
       properties: {
         taskId: { type: "string" },
-        timeoutSec: { type: "number", description: "Max wait seconds (default: 300)." },
-        stallTimeoutSec: { type: "number", description: "Idle stall watchdog seconds (default: 180)." },
-        runGates: { type: "boolean", description: "Automatically run deterministic gates after turn completes (default: true)." },
-        expectCodeChanges: { type: "boolean", description: "Flag early-stop if 0 files changed this turn (default: true)." },
+        timeoutSec: { type: "number" },
+        stallTimeoutSec: { type: "number" },
+        runGates: { type: "boolean" },
+        expectCodeChanges: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "warden_read_session_log",
+    description:
+      "Read Codex's real recorded Session Log (reasoning summaries, exact commands & outputs, file patches, blocked edits, plans) to verify whether Codex is telling the truth without reading raw project source files.",
+    inputSchema: {
+      type: "object",
+      required: ["taskId"],
+      properties: {
+        taskId: { type: "string" },
+        turnId: { type: "string", description: "Optional specific turnId to inspect." },
+        limit: { type: "number", description: "Max recent turns to return (default: 5)." },
+      },
+    },
+  },
+  {
+    name: "warden_codex_fresh_reset",
+    description:
+      "Clean-Slate Session Reset: when Codex loops, runs wild, or gets confused from a bloated context, discard the current Codex session, optionally revert uncommitted working-tree mess in allowedDirs, record concise pitfallsToAvoid, and prepare a brand-new zero-history session!",
+    inputSchema: {
+      type: "object",
+      required: ["taskId"],
+      properties: {
+        taskId: { type: "string" },
+        reason: { type: "string", description: "Why the old session is being discarded (e.g. context rot / looping)." },
+        pitfallsToAvoid: {
+          oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+          description: "Crisp lessons/constraints carried into the fresh zero-history session so Codex doesn't repeat the same mistake.",
+        },
+        revertUncommittedInScope: {
+          type: "boolean",
+          description: "If true, safely reverts uncommitted changes inside allowedDirs (preserving baseline dirty files) before restarting cleanly.",
+        },
+        revertUncommitted: {
+          type: "boolean",
+          description: "Alias for revertUncommittedInScope.",
+        },
       },
     },
   },
   {
     name: "warden_codex_steer",
-    description:
-      "Send a mid-turn steering correction (`turn/steer`) to a currently running Codex turn without waiting for it to finish.",
+    description: "Send a mid-turn steering correction (`turn/steer`) to a running Codex turn.",
     inputSchema: {
       type: "object",
       required: ["taskId", "instruction"],
       properties: {
         taskId: { type: "string" },
-        instruction: { type: "string", description: "Immediate mid-turn correction for Codex." },
+        instruction: { type: "string" },
       },
     },
   },
   {
     name: "warden_codex_interrupt",
-    description: "Immediately interrupt/cancel a runaway or stalled Codex turn (`turn/interrupt`).",
+    description: "Immediately interrupt/cancel a runaway or stalled Codex turn.",
     inputSchema: {
       type: "object",
       required: ["taskId"],
-      properties: {
-        taskId: { type: "string" },
-      },
+      properties: { taskId: { type: "string" } },
     },
   },
   {
     name: "warden_run_gates",
-    description:
-      "Run the task's deterministic verification gates (scope boundary, charter static checks, and parent-authored gateCommands) and return compact JSON without exposing raw source code.",
+    description: "Run deterministic verification gates asynchronously and return compact JSON.",
     inputSchema: {
       type: "object",
       required: ["taskId"],
-      properties: {
-        taskId: { type: "string" },
-      },
+      properties: { taskId: { type: "string" } },
     },
   },
   {
     name: "warden_todo_verdict",
     description:
-      "Record acceptance verdict for the active Todo item: `passed` (requires gates allPassed=true for this attempt or parent CLI waiver), `rejected` (logs gap for rework), or `blocked` (escalate to Parent).",
+      "Record acceptance verdict for the active Todo item: `passed` (requires gates allPassed=true), `rejected` (logs gap for rework), or `blocked`.",
     inputSchema: {
       type: "object",
       required: ["taskId", "verdict"],
@@ -201,26 +202,41 @@ const TOOLS = [
         taskId: { type: "string" },
         todoId: { type: "string" },
         verdict: { type: "string", enum: ["passed", "rejected", "blocked"] },
-        gapSummary: { type: "string", description: "Concrete gap list when verdict=rejected." },
-        nextInstruction: { type: "string", description: "Planned next rework prompt when verdict=rejected." },
-        blockerReason: { type: "string", description: "Why parent escalation/ACL unlock is needed when verdict=blocked." },
+        gapSummary: { type: "string" },
+        nextInstruction: { type: "string" },
+        blockerReason: { type: "string" },
       },
     },
   },
   {
     name: "warden_emit_report",
     description:
-      "Emit the strictly sanitized `yopo-warden.delivery-report.v1` JSON report to send back to the Parent Agent (zero raw Codex chatter).",
+      "Emit the human-verifiable 4-part evidence delivery report (`yopo-warden.delivery-report.v2`). Requires `fileEvidences` explaining WHY each file changed, WHAT concrete logic changed, WHY this approach was chosen, and OBSERVED verification effect.",
     inputSchema: {
       type: "object",
-      required: ["taskId"],
+      required: ["taskId", "summary"],
       properties: {
         taskId: { type: "string" },
-        summary: { type: "string", description: "Concise, factual engineering summary written by Warden." },
+        summary: { type: "string", description: "Overall factual engineering summary." },
+        fileEvidences: {
+          type: "array",
+          description: "Required when files were modified: concrete 4-part human-verifiable evidence per file.",
+          items: {
+            type: "object",
+            required: ["file", "whyChanged", "whatChanged", "whyThisApproach", "observedEffect"],
+            properties: {
+              file: { type: "string" },
+              whyChanged: { type: "string", description: "为什么要改这个文件（原问题/缺口在哪）" },
+              whatChanged: { type: "string", description: "具体改了什么细节（具体函数/逻辑变更，禁只报行数）" },
+              whyThisApproach: { type: "string", description: "为什么要这么改（设计依据与取舍）" },
+              observedEffect: { type: "string", description: "改完后的真实运行效果与验证输出证据" },
+              sessionTurnId: { type: "string", description: "Optional turnId anchor in Session Log." },
+            },
+          },
+        },
         contractQuestions: {
           type: "array",
           items: { type: "string" },
-          description: "Any upstream contract ambiguities discovered.",
         },
       },
     },
@@ -230,14 +246,20 @@ const TOOLS = [
 function buildCodexDeveloperInstructions(task) {
   const scopeText =
     task.allowedDirs.length > 0
-      ? `STRICT FILE SCOPE: You may ONLY modify files matching: ${task.allowedDirs.join(", ")}. Never touch files outside this scope. Never run git commit.`
-      : "Never run git commit or modify unrelated files.";
+      ? `STRICT FILE SCOPE: You may ONLY modify files matching: ${task.allowedDirs.join(", ")}. Never touch files outside this scope. Never run git commit. Never delete test files or add skip markers to fake passing tests.`
+      : "Never run git commit, delete tests, or modify unrelated files.";
   return [
-    "You are a focused implementation worker supervised by a YOPO Warden.",
+    "You are a focused implementation worker supervised by a YOPO Warden that audits your full Session Log.",
     scopeText,
-    "Do NOT write long apologetic or defensive essays. Do NOT stop early before running verification checks.",
-    "Make the exact required edits cleanly, run the specified verification checks, and return a concise factual summary.",
+    "ANTI-DECEPTION RULE: Vague 5-line summaries like 'Modified 3 files, added 80 lines, tests pass' will be AUTOMATICALLY REJECTED.",
+    "In your final reply, for EVERY modified file you MUST concretely state: (1) WHY that file needed changing, (2) WHAT specific functions/states/logic changed, (3) WHY you chose that approach, and (4) WHAT exact command you ran and its observed output.",
   ].join("\n");
+}
+
+function resolveEffectiveProfileForTask(task) {
+  const assigned = findAssignedProfileForTask(task.id, task.wardenConvId);
+  if (assigned) return assigned;
+  return task.profile;
 }
 
 async function handleToolCall(name, args = {}) {
@@ -250,20 +272,20 @@ async function handleToolCall(name, args = {}) {
       const profile = getProfile(args.profile || undefined);
       const conn = pool.get(profile.name);
       const models = await conn.listModels();
-      return { profile: profile.name, models };
+      return { profile: profile.name, kind: profile.kind, models };
     }
 
     case "warden_task_create": {
-      // Security invariant (SEC-1): reject arbitrary shell gateCommands from untrusted MCP callers
       if (Array.isArray(args.gateCommands) && args.gateCommands.length > 0) {
         throw new Error(
-          "SECURITY_POLICY: custom shell `gateCommands` cannot be supplied via MCP `warden_task_create`. Have the Parent Agent create the task via `bin/yopo-task.mjs create --gate ...`, or omit `gateCommands` to use built-in deterministic scope & charter gates."
+          "SECURITY_POLICY: custom shell `gateCommands` cannot be supplied via MCP `warden_task_create`. Use `bin/yopo-task.mjs create` or Web Dashboard."
         );
       }
-
-      const gitBaseline = await captureGitBaseline(args.cwd);
+      const safeCwd = assertSafeTaskCwd(args.cwd);
+      const gitBaseline = await captureGitBaseline(safeCwd);
       const task = createTask({
         ...args,
+        cwd: safeCwd,
         gateCommands: [],
         createdBy: "mcp",
         gitBaseline,
@@ -290,14 +312,16 @@ async function handleToolCall(name, args = {}) {
         taskId: task.id,
         status: task.status,
         createdBy: task.createdBy,
-        profile: task.profile,
+        profile: resolveEffectiveProfileForTask(task),
         cwd: task.cwd,
         goal: task.goal,
         allowedDirs: task.allowedDirs,
         gateCommands: task.gateCommands,
         codexThreadId: task.codexThreadId,
+        archivedThreadsCount: (task.archivedThreads || []).length,
         activeTurnId: task.activeTurnId,
         activeTodoId: task.activeTodoId,
+        pendingHumanNotesCount: (task.pendingHumanNotes || []).length,
         todos: task.todos,
         lastGateReport: task.lastGateReport,
         blockers: task.blockers,
@@ -306,13 +330,26 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "warden_codex_dispatch": {
-      // Pre-validate Todo wall claim BEFORE mutating or spawning Codex
       const preview = resolveClaimableTodo(args.taskId, args.todoId || null);
       const task = preview.task;
-      const conn = pool.get(task.profile);
+      const effectiveProfile = resolveEffectiveProfileForTask(task);
+      const conn = pool.get(effectiveProfile);
       const devInst = buildCodexDeveloperInstructions(task);
+      const profileChanged = Boolean(task.codexThreadId && effectiveProfile !== task.profile);
+      const modelChanged = Boolean(task.codexThreadId && args.model && args.model !== task.model);
 
-      if (!task.codexThreadId || args.freshThread) {
+      if (!task.codexThreadId || args.freshThread || profileChanged || modelChanged) {
+        if ((profileChanged || modelChanged) && task.codexThreadId) {
+          if (!Array.isArray(task.archivedThreads)) task.archivedThreads = [];
+          task.archivedThreads.push({
+            threadId: task.codexThreadId,
+            profile: task.profile,
+            archivedAt: new Date().toISOString(),
+            reason: profileChanged
+              ? `Profile switched from '${task.profile}' to '${effectiveProfile}'`
+              : `Model switched from '${task.model}' to '${args.model}'`,
+          });
+        }
         const started = await conn.startThread({
           cwd: task.cwd,
           model: args.model || task.model || undefined,
@@ -321,32 +358,60 @@ async function handleToolCall(name, args = {}) {
           developerInstructions: devInst,
         });
         task.codexThreadId = started.threadId;
-        // Persist threadId immediately so even if turn/start fails, no orphan thread is lost
+        task.profile = effectiveProfile;
+        if (args.model) task.model = args.model;
         saveTask(task);
       } else if (!conn.threadMeta.has(task.codexThreadId)) {
-        await conn.resumeThread({
+        const resumed = await conn.resumeThread({
           threadId: task.codexThreadId,
           cwd: task.cwd,
           sandbox: task.sandbox || "workspace-write",
           allowedDirs: task.allowedDirs,
           developerInstructions: devInst,
         });
+        if (resumed?.threadId && resumed.threadId !== task.codexThreadId) {
+          task.codexThreadId = resumed.threadId;
+          saveTask(task);
+        }
       }
 
       const preChanges = await inspectGitChanges(task.cwd, task.gitBaseline);
+      const humanNotes = consumeHumanNotes(task.id);
+      const pitfalls = preview.todo.pitfallsToAvoid || [];
       const nextAttempt = preview.todo.attempts + 1;
 
-      const fullPrompt = [
-        `[ACTIVE TODO ${preview.todo.id} — Attempt #${nextAttempt}]`,
+      const sections = [
+        `[ACTIVE TODO ${preview.todo.id} — Attempt #${nextAttempt}${preview.todo.sessionResets ? ` (Clean-Slate Session #${preview.todo.sessionResets + 1})` : ""}]`,
         `Title: ${preview.todo.title}`,
         `Acceptance Criteria: ${preview.todo.criteria}`,
         task.allowedDirs.length > 0 ? `Allowed Paths: ${task.allowedDirs.join(", ")}` : null,
+      ];
+
+      if (pitfalls.length > 0) {
+        sections.push(
+          "",
+          "CRITICAL PITFALLS FROM PRIOR DISCARDED SESSIONS (DO NOT REPEAT):",
+          ...pitfalls.map((p, idx) => `  ${idx + 1}. ${p}`)
+        );
+      }
+
+      if (humanNotes.length > 0) {
+        sections.push(
+          "",
+          "DIRECT USER NOTES FROM DASHBOARD (HIGHEST PRIORITY):",
+          ...humanNotes.map((n) => `  - [${n.ts}] ${n.text}`)
+        );
+      }
+
+      sections.push(
         "",
         "Instruction:",
         args.instruction,
-      ]
-        .filter((x) => x !== null)
-        .join("\n");
+        "",
+        "Required Report Format: For every modified file, explicitly state (1) Why changed, (2) Exact logic changed, (3) Why this approach, (4) Observed verification command & output."
+      );
+
+      const fullPrompt = sections.filter((x) => x !== null).join("\n");
 
       const turn = await conn.startTurn({
         threadId: task.codexThreadId,
@@ -358,9 +423,9 @@ async function handleToolCall(name, args = {}) {
         allowedDirs: task.allowedDirs,
       });
 
-      // Commit Todo claim ONLY after startTurn succeeded (ENG-13)
       const claimed = claimTodoItem(task.id, preview.todo.id);
       claimed.task.codexThreadId = task.codexThreadId;
+      claimed.task.profile = effectiveProfile;
       claimed.task.activeTurnId = turn.turnId;
       saveTask(claimed.task);
 
@@ -373,8 +438,10 @@ async function handleToolCall(name, args = {}) {
         taskId: claimed.task.id,
         todoId: claimed.todo.id,
         attempt: claimed.todo.attempts,
+        sessionResets: claimed.todo.sessionResets || 0,
+        injectedHumanNotes: humanNotes.length,
         resumedTodo: claimed.resumed,
-        profile: claimed.task.profile,
+        profile: effectiveProfile,
         threadId: claimed.task.codexThreadId,
         turnId: turn.turnId,
       };
@@ -385,7 +452,8 @@ async function handleToolCall(name, args = {}) {
       if (!task.codexThreadId || !task.activeTurnId) {
         throw new Error(`Task '${task.id}' has no active Codex turn. Call warden_codex_dispatch first.`);
       }
-      const conn = pool.get(task.profile);
+      const activeProfile = task.profile;
+      const conn = pool.get(activeProfile);
       const turn = await conn.waitForTurn({
         threadId: task.codexThreadId,
         turnId: task.activeTurnId,
@@ -393,12 +461,14 @@ async function handleToolCall(name, args = {}) {
         stallTimeoutSec: args.stallTimeoutSec ?? 180,
       });
 
-      // Only auto-run deterministic gates once Codex actually completed the turn (never mid-turn on stall/timeout!)
       let gateReport = null;
       if (args.runGates !== false && turn.status === "completed") {
+        const sib = getSiblingScopeContext(task, turn);
         gateReport = await runDeterministicGates({
           cwd: task.cwd,
           allowedDirs: task.allowedDirs,
+          peerAllowedDirs: sib.peerAllowedDirs,
+          selfTouchedPaths: sib.selfTouchedPaths,
           gateCommands: task.gateCommands,
           enableCharterChecks: task.enableCharterChecks,
           gitBaseline: task.gitBaseline,
@@ -406,7 +476,6 @@ async function handleToolCall(name, args = {}) {
         attachGateReport(task.id, gateReport);
       }
 
-      // Measure per-turn file delta (not cumulative repo count)
       let turnFileDeltaCount = 0;
       const preSet = turnPreFiles.get(`${task.id}:${turn.turnId}`);
       if (gateReport && preSet) {
@@ -418,39 +487,149 @@ async function handleToolCall(name, args = {}) {
         turnPreFiles.delete(`${task.id}:${turn.turnId}`);
       }
 
+      const activeTodo = task.todos.find((t) => t.id === task.activeTodoId);
       const expectCodeChanges = args.expectCodeChanges ?? task.sandbox !== "read-only";
-      const failureModes = detectFailureModes(turn, {
+      const baseFlags = detectFailureModes(turn, {
         expectCodeChanges,
         turnFileDeltaCount,
         gatesAllPassed: gateReport ? gateReport.allPassed : null,
       });
+      const sessionAudit = auditClaimAgainstSessionLog({
+        turn,
+        todoAttempt: activeTodo?.attempts || 1,
+        turnFileDeltaCount,
+        gateReport,
+        expectCodeChanges,
+      });
+      const failureModes = [...baseFlags, ...sessionAudit.issues];
+      const codexMessage = sanitizeCodexProseForWarden(turn.finalMessage, 4000);
 
-      const codexMessage = sanitizeCodexProseForWarden(turn.finalMessage, 3200);
+      // Persist full Session Log entry for Warden (`warden_read_session_log`) & Web Dashboard!
+      if (turn.status !== "stalled" && turn.status !== "wait_timeout") {
+        appendSessionTurnLog(task.id, {
+          taskId: task.id,
+          todoId: task.activeTodoId,
+          attempt: activeTodo?.attempts || 1,
+          profile: activeProfile,
+          threadId: task.codexThreadId,
+          turnId: turn.turnId,
+          status: turn.status,
+          durationMs: turn.completedAt && turn.startedAt ? turn.completedAt - turn.startedAt : null,
+          reasoningLog: turn.reasoningLog || [],
+          planUpdates: turn.planUpdates || [],
+          diffStatSummary: turn.diffStatSummary || null,
+          commands: turn.commands || [],
+          fileChanges: turn.fileChanges || [],
+          declinedApprovals: turn.declinedApprovals || [],
+          sessionEvents: turn.sessionEvents || [],
+          codexMessage,
+          failureModes,
+          recommendFreshReset: sessionAudit.recommendFreshReset,
+          gateSummary: gateReport?.summary || null,
+          gateAllPassed: gateReport?.allPassed ?? null,
+        });
+      }
 
       appendTurnRecord(task.id, {
         todoId: task.activeTodoId,
+        threadId: task.codexThreadId,
         turnId: turn.turnId,
         status: turn.status,
         fileChangeCount: turn.fileChanges?.length || 0,
         turnFileDeltaCount,
         commandCount: turn.commands?.length || 0,
+        touchedPaths: [
+          ...(turn.fileChanges || []).map((f) => f?.path).filter(Boolean),
+          ...(turn.declinedApprovals || []).flatMap((d) => d?.outOfScope || []).filter(Boolean),
+        ].slice(0, 60),
         failureModeCodes: failureModes.map((f) => f.code),
+        recommendFreshReset: sessionAudit.recommendFreshReset,
         gateAllPassed: gateReport?.allPassed ?? null,
       });
 
       return {
         taskId: task.id,
         todoId: task.activeTodoId,
+        attempt: activeTodo?.attempts || 1,
         threadId: task.codexThreadId,
         turnId: turn.turnId,
         status: turn.status,
         error: turn.error || null,
         codexMessage,
-        commands: (turn.commands || []).slice(-20),
-        fileChanges: (turn.fileChanges || []).slice(-50),
-        declinedApprovals: turn.declinedApprovals || [],
+        sessionLogDigest: {
+          reasoningSteps: (turn.reasoningLog || []).length,
+          reasoningPreview: (turn.reasoningLog || []).slice(-3),
+          commandsExecuted: (turn.commands || []).slice(-20),
+          filesTouchedInLog: (turn.fileChanges || []).slice(-50),
+          diffStatSummary: turn.diffStatSummary || null,
+          declinedOutOfScopeEdits: turn.declinedApprovals || [],
+        },
         failureModes,
+        recommendFreshReset: sessionAudit.recommendFreshReset,
         gateReport,
+      };
+    }
+
+    case "warden_read_session_log": {
+      const logs = readSessionTurnLogs(args.taskId, {
+        turnId: args.turnId || null,
+        limit: args.limit ?? 5,
+      });
+      return {
+        taskId: args.taskId,
+        turnCountReturned: logs.length,
+        sessionLogs: logs,
+      };
+    }
+
+    case "warden_codex_fresh_reset": {
+      if (args.switchProfile) {
+        throw new Error(
+          "SECURITY_POLICY: wardens cannot switch Codex profiles via MCP. Request a profile change via Web Dashboard or `bin/yopo-acl.mjs config --profile`."
+        );
+      }
+      const task = loadTask(args.taskId);
+      // Interrupt running turn if any (using the profile that owns activeTurnId)
+      if (task.codexThreadId && task.activeTurnId) {
+        try {
+          const conn = pool.get(task.profile);
+          await conn.interruptTurn({ threadId: task.codexThreadId, turnId: task.activeTurnId });
+        } catch {
+          // ignore if already finished
+        }
+      }
+
+      const shouldRevert = Boolean(args.revertUncommittedInScope ?? args.revertUncommitted);
+      let revertedPaths = [];
+      if (shouldRevert && task.allowedDirs?.length > 0) {
+        revertedPaths = await revertUncommittedInScope(task.cwd, task.allowedDirs, task.gitBaseline);
+      }
+
+      const reason = args.reason || "Clean-slate session reset requested by warden";
+      const resetRes = resetTaskCodexSession(args.taskId, {
+        reason,
+        pitfallsToAvoid: args.pitfallsToAvoid || "",
+        newProfile: null,
+      });
+
+      appendSessionTurnLog(args.taskId, {
+        taskId: args.taskId,
+        todoId: resetRes.activeTodo?.id || null,
+        type: "fresh_session_reset",
+        archivedThreadId: resetRes.archivedThreadId,
+        resetCount: resetRes.resetCount,
+        reason,
+        pitfallsToAvoid: args.pitfallsToAvoid || "",
+        revertedPaths,
+      });
+
+      return {
+        ok: true,
+        taskId: args.taskId,
+        archivedThreadId: resetRes.archivedThreadId,
+        totalResetsOnTask: resetRes.resetCount,
+        revertedPaths,
+        nextDispatchWillUseFreshSession: true,
       };
     }
 
@@ -486,9 +665,12 @@ async function handleToolCall(name, args = {}) {
         );
       }
       const task = loadTask(args.taskId);
+      const sib = getSiblingScopeContext(task);
       const report = await runDeterministicGates({
         cwd: task.cwd,
         allowedDirs: task.allowedDirs,
+        peerAllowedDirs: sib.peerAllowedDirs,
+        selfTouchedPaths: sib.selfTouchedPaths,
         gateCommands: task.gateCommands || [],
         enableCharterChecks: task.enableCharterChecks,
         gitBaseline: task.gitBaseline,
@@ -500,7 +682,7 @@ async function handleToolCall(name, args = {}) {
     case "warden_todo_verdict": {
       if (args.waiveReason) {
         throw new Error(
-          "SECURITY_POLICY: wardens cannot self-waive failed gates. Request a parent waiver via `bin/yopo-task.mjs waive`."
+          "SECURITY_POLICY: wardens cannot self-waive failed gates. Request a parent waiver via `bin/yopo-task.mjs waive` or Web Dashboard."
         );
       }
       const { task, todo } = recordTodoVerdict(args.taskId, args.todoId, args.verdict, {
@@ -517,6 +699,7 @@ async function handleToolCall(name, args = {}) {
           title: todo.title,
           status: todo.status,
           attempts: todo.attempts,
+          sessionResets: todo.sessionResets || 0,
           gapCount: todo.gaps.length,
         },
         remainingTodos: task.todos
@@ -562,7 +745,7 @@ function startServer() {
           result: {
             protocolVersion: params?.protocolVersion || "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "yopo-warden", version: "0.2.0" },
+            serverInfo: { name: "yopo-warden", version: "1.0.0" },
           },
         });
         return;

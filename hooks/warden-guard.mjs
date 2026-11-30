@@ -1,17 +1,13 @@
 #!/usr/bin/env node
 /**
- * Antigravity Lifecycle Hook for YOPO Warden (Hardened v2)
+ * Antigravity Lifecycle Hook for YOPO Warden (v1.0 Universal Multi-Agent Edition)
  *
- * Security & Reliability Guarantees:
- * 1. Always detects conversation role FIRST (before any tool-specific handlers).
- * 2. Streams step 0 of `transcriptPath` up to 4 MB (with prefix fallback) so large
- *    Contract Briefs (>16 KB) NEVER fail open.
- * 3. Anchors marker detection strictly to prompt start (`content=[YOPO_WARDEN_SESSION...]`)
- *    and matches `invoke_subagent` ONLY on `TypeName` (`codex-warden` / `yopo-warden`),
- *    preventing false lockouts of ordinary research/coding subagents.
- * 4. Enforces a STRICT ALLOWLIST on warden subagents via `evaluateWardenToolAccess`.
- * 5. Automatically binds `wardenConvId` / `taskId` on `warden_task_create` (via `overwrite`)
- *    and `warden_codex_dispatch` (via ACL update) so the `Stop` hook gap-loop always fires.
+ * Adapts seamlessly across ALL Antigravity multi-agent modes:
+ * 1. Single Agent + Multiple Subagents (`invoke_subagent` with `TypeName="codex-warden"`)
+ * 2. Dynamic Workflows (`run_workflow` `agent(type_name="codex-warden")` -> `USER_INPUT` step 0 + `finish` tool)
+ * 3. Teamwork / Swarm (`swarm(action="add", name="codex-warden-...")` -> auto-stamps `brief`)
+ * 4. Per-Agent Dashboard Autonomy: Any conversation toggled to `ISOLATED` / `READ_ONLY` / `UNRESTRICTED`
+ *    in the local Web Dashboard (`http://127.0.0.1:18990`) is enforced immediately!
  */
 
 import fs from "node:fs";
@@ -26,12 +22,15 @@ import {
 import { getStateDir, readJsonSafe } from "../src/paths.mjs";
 
 const WARDEN_MARKER = "[YOPO_WARDEN_SESSION]";
-const WARDEN_MARKER_PREFIX_RE = /^\[YOPO_WARDEN_SESSION(?:\s+task=[a-zA-Z0-9._-]+)?\](?:\r?\n|\s|$)/;
+const WARDEN_MARKER_PREFIX_RE = /^\[YOPO_WARDEN_SESSION(?:\s+task=([a-zA-Z0-9._-]+))?\](?:\r?\n|\s|$)/;
 const WARDEN_TYPE_RE = /^(?:codex[-_]warden|yopo[-_]warden)$/i;
-// Strict anchored match at the start of the subagent's prompt inside step 0 content
-const ANCHORED_MARKER_RE = /\bcontent=\[YOPO_WARDEN_SESSION(?:\s+task=([a-zA-Z0-9._-]+))?\](?:\r?\n|\s|$)/;
-// Raw-JSON fallback match (where newlines are escaped as literal `\n`)
-const RAW_JSON_MARKER_RE = /\bcontent=\[YOPO_WARDEN_SESSION(?:\s+task=([a-zA-Z0-9._-]+))?\](?:\\r?\\n|\r?\n|\s|"|$)/;
+const SWARM_WARDEN_NAME_RE = /^(?:codex[-_]warden|yopo[-_]warden)(?:[-_][a-zA-Z0-9_-]+)?$/i;
+
+// Subagent / Swarm step-0 SYSTEM_MESSAGE anchored match (matches right after `content=` or on its own line in a swarm header, never mid-sentence!)
+const ANCHORED_SYS_MARKER_RE = /(?:content=|\r?\n)\[YOPO_WARDEN_SESSION(?:\s+task=([a-zA-Z0-9._-]+))?\](?:\r?\n|\s|$)/;
+// Workflow / Single-agent step-0 USER_INPUT anchored match (starts right at beginning or after <USER_REQUEST>\n)
+const ANCHORED_USER_MARKER_RE = /^(?:<USER_REQUEST>\s*)?\[YOPO_WARDEN_SESSION(?:\s+task=([a-zA-Z0-9._-]+))?\](?:\r?\n|\s|$)/;
+const RAW_JSON_MARKER_RE = /(?:content=|\\n|")\[YOPO_WARDEN_SESSION(?:\s+task=([a-zA-Z0-9._-]+))?\](?:\\r?\\n|\r?\n|\s|"|$)/;
 const MAX_LINE0_BYTES = 4 * 1024 * 1024;
 
 function readFirstLine(filePath) {
@@ -46,7 +45,7 @@ function readFirstLine(filePath) {
         const n = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, total);
         if (n <= 0) break;
         const slice = chunkBuf.subarray(0, n);
-        const nlIdx = slice.indexOf(0x0a); // '\n'
+        const nlIdx = slice.indexOf(0x0a);
         if (nlIdx >= 0) {
           chunks.push(Buffer.from(slice.subarray(0, nlIdx)));
           break;
@@ -70,9 +69,19 @@ function detectConversationRole(payload) {
   const cached = getConversationAcl(convId);
   if (cached) return cached;
 
+  // Check explicit agent metadata if provided by Antigravity CLI/IDE (`--agent codex-warden`)
+  const explicitAgentName = String(
+    payload.agentName || payload.agentType || payload.agent || ""
+  ).trim();
+  if (explicitAgentName && WARDEN_TYPE_RE.test(explicitAgentName)) {
+    return registerWarden(convId, {
+      orchestrationKind: "single_agent",
+      reason: `Auto-locked via payload agent=${explicitAgentName}`,
+    });
+  }
+
   const firstLine = readFirstLine(payload.transcriptPath);
   if (!firstLine) {
-    // At SessionStart the transcript may not be flushed yet; defer classification
     return null;
   }
 
@@ -80,14 +89,14 @@ function detectConversationRole(payload) {
   try {
     step0 = JSON.parse(firstLine);
   } catch {
-    // Fail-safe fallback for abnormally huge (>4MB) step 0 lines: inspect raw JSON prefix directly
     if (
-      firstLine.includes('"type":"SYSTEM_MESSAGE"') &&
+      (firstLine.includes('"type":"SYSTEM_MESSAGE"') || firstLine.includes('"type":"USER_INPUT"')) &&
       RAW_JSON_MARKER_RE.test(firstLine.slice(0, 8192))
     ) {
       const m = firstLine.slice(0, 8192).match(RAW_JSON_MARKER_RE);
       const senderMatch = firstLine.slice(0, 2048).match(/sender=([0-9a-f-]{8,})/i);
       return registerWarden(convId, {
+        orchestrationKind: firstLine.includes('"type":"USER_INPUT"') ? "workflow" : "subagent",
         parentConvId: senderMatch ? senderMatch[1] : null,
         taskId: m?.[1] || null,
         reason: "Auto-locked via prefix fallback on oversized transcript step 0",
@@ -96,20 +105,40 @@ function detectConversationRole(payload) {
     return null;
   }
 
+  // Case A: Subagent (`invoke_subagent`) or Swarm worker (`swarm add`) -> step 0 is SYSTEM_MESSAGE
   if (step0?.type === "SYSTEM_MESSAGE" && typeof step0.content === "string") {
     const content = step0.content;
-    const match = content.match(ANCHORED_MARKER_RE);
+    const match = content.match(ANCHORED_SYS_MARKER_RE);
     if (match) {
       const senderMatch = content.match(/sender=([0-9a-f-]{8,})/i);
       return registerWarden(convId, {
+        orchestrationKind: "subagent_or_swarm",
         parentConvId: senderMatch ? senderMatch[1] : null,
         taskId: match[1] || null,
-        reason: "Auto-locked via anchored transcript step 0 warden marker",
+        reason: "Auto-locked via anchored SYSTEM_MESSAGE warden marker",
+      });
+    }
+    const senderMatch = content.match(/sender=([0-9a-f-]{8,})/i);
+    return registerNormal(convId, {
+      orchestrationKind: "subagent",
+      parentConvId: senderMatch ? senderMatch[1] : null,
+    });
+  }
+
+  // Case B: `run_workflow` agent (`type_name="codex-warden"`) -> step 0 is USER_INPUT starting with marker
+  if (step0?.type === "USER_INPUT" && typeof step0.content === "string") {
+    const trimmed = step0.content.trimStart();
+    const match = trimmed.match(ANCHORED_USER_MARKER_RE);
+    if (match) {
+      return registerWarden(convId, {
+        orchestrationKind: "workflow",
+        taskId: match[1] || null,
+        reason: "Auto-locked via anchored workflow USER_INPUT warden marker",
       });
     }
   }
 
-  return registerNormal(convId);
+  return registerNormal(convId, { orchestrationKind: "main" });
 }
 
 function handleParentInvokeSubagent(payload) {
@@ -117,7 +146,6 @@ function handleParentInvokeSubagent(payload) {
   const typeName = String(args.TypeName || "").trim();
   const prompt = String(args.Prompt || "");
 
-  // Match strictly on TypeName so ordinary subagents with "warden" in their Role are never falsely locked
   if (!WARDEN_TYPE_RE.test(typeName)) {
     return { decision: "allow" };
   }
@@ -133,24 +161,44 @@ function handleParentInvokeSubagent(payload) {
   return { decision: "allow" };
 }
 
-/**
- * Automatically binds `taskId` on `warden_codex_dispatch` / `warden_task_status`
- * so the `Stop` hook gap-loop always knows which Parent-authored task belongs to
- * this warden conversation.
- */
+function handleParentSwarmAdd(payload) {
+  const args = payload.toolCall?.args || {};
+  if (String(args.action || "") !== "add") {
+    return { decision: "allow" };
+  }
+  const workerName = String(args.name || "").trim();
+  const brief = String(args.brief || "");
+  if (!SWARM_WARDEN_NAME_RE.test(workerName)) {
+    return { decision: "allow" };
+  }
+  if (!WARDEN_MARKER_PREFIX_RE.test(brief.trimStart())) {
+    return {
+      decision: "allow",
+      overwrite: {
+        brief: `${WARDEN_MARKER}\n${brief}`,
+      },
+    };
+  }
+  return { decision: "allow" };
+}
+
 function maybeBindWardenTask(entry, toolName, args) {
   const lower = String(toolName || "").toLowerCase();
   const convId = entry.conversationId;
 
   const isWardenPrefixed =
     lower.startsWith("yopo-warden") || lower.startsWith("mcp__yopo-warden");
-  const isDirectBindTool =
-    lower === "warden_codex_dispatch" ||
-    lower === "warden_task_status" ||
-    (isWardenPrefixed &&
-      (lower.endsWith("_warden_codex_dispatch") || lower.endsWith("_warden_task_status")));
+  const bindableTools = new Set([
+    "warden_codex_dispatch",
+    "warden_task_status",
+    "warden_read_session_log",
+    "warden_codex_fresh_reset",
+  ]);
+  const isDirectBind =
+    bindableTools.has(lower) ||
+    (isWardenPrefixed && [...bindableTools].some((t) => lower.endsWith(`_${t}`)));
 
-  if (isDirectBindTool && typeof args.taskId === "string" && args.taskId) {
+  if (isDirectBind && typeof args.taskId === "string" && args.taskId) {
     bindTaskToWarden(convId, args.taskId);
     return { decision: "allow" };
   }
@@ -158,11 +206,7 @@ function maybeBindWardenTask(entry, toolName, args) {
   if (lower === "call_mcp_tool") {
     const tName = String(args.ToolName || args.toolName || "").trim();
     const tArgs = args.Arguments || args.arguments || {};
-    if (
-      (tName === "warden_codex_dispatch" || tName === "warden_task_status") &&
-      typeof tArgs?.taskId === "string" &&
-      tArgs.taskId
-    ) {
+    if (bindableTools.has(tName) && typeof tArgs?.taskId === "string" && tArgs.taskId) {
       bindTaskToWarden(convId, tArgs.taskId);
     }
   }
@@ -172,7 +216,7 @@ function maybeBindWardenTask(entry, toolName, args) {
 
 function handleStop(payload) {
   const entry = detectConversationRole(payload);
-  if (!entry || entry.role !== "warden") {
+  if (!entry || entry.role !== "warden" || entry.mode === "UNRESTRICTED") {
     return {};
   }
   if (payload.continuationActive === true) return {};
@@ -199,7 +243,7 @@ function handleStop(payload) {
           .join(", ");
         return {
           decision: "continue",
-          reason: `YOPO_GAP_LOOP: Task '${task.id}' still has ${remaining.length} unfinished Todo item(s): [${nextTitles}]. Continue supervising Codex until all Todo items pass gates, or mark the task blocked and emit a sanitized delivery report.`,
+          reason: `YOPO_GAP_LOOP: Task '${task.id}' still has ${remaining.length} unfinished Todo item(s): [${nextTitles}]. Keep driving Codex (or use warden_codex_fresh_reset if Codex's context is polluted/looping) until all Todo items pass with 4-part evidence.`,
         };
       }
     }
@@ -231,11 +275,9 @@ function main() {
     const toolName = payload.toolCall?.name || "";
     const args = payload.toolCall?.args || {};
 
-    // CRITICAL ORDERING: ALWAYS classify caller role FIRST so a warden cannot
-    // reach parent-only `invoke_subagent` logic!
     const entry = detectConversationRole(payload);
 
-    if (entry && entry.role === "warden") {
+    if (entry && entry.role === "warden" && entry.mode !== "UNRESTRICTED") {
       const verdict = evaluateWardenToolAccess(
         entry,
         toolName,
@@ -251,9 +293,13 @@ function main() {
       return;
     }
 
-    // Non-warden (Parent / ordinary subagent): auto-stamp warden marker on codex-warden spawns
     if (toolName === "invoke_subagent") {
       process.stdout.write(JSON.stringify(handleParentInvokeSubagent(payload)));
+      return;
+    }
+
+    if (toolName === "swarm") {
+      process.stdout.write(JSON.stringify(handleParentSwarmAdd(payload)));
       return;
     }
 

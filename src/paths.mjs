@@ -2,7 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+
+const execFileAsync = promisify(execFile);
 
 const __pathsDirname = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(__pathsDirname, "..");
@@ -263,6 +267,8 @@ export function assertSafeTaskCwd(cwd) {
     resolveSafePath(getStateDir()),
     resolveSafePath(path.join(home, ".gemini", "config")),
     resolveSafePath(path.join(home, ".codex")),
+    resolveSafePath(path.join(home, ".codex-profiles")),
+    resolveSafePath(path.join(home, ".yopo-warden")),
     resolveSafePath(PLUGIN_ROOT),
   ]
     .filter(Boolean)
@@ -299,4 +305,116 @@ export function parseDurationMs(spec) {
   const unit = m[2] || "m";
   const mult = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 }[unit];
   return Math.max(1000, Math.round(val * mult));
+}
+
+/**
+ * Strictly sanitizes `allowedDirs` into safe relative directory/file prefixes inside `repoRoot`
+ * for `git checkout --` / `git clean` (blocks `.`, `..`, `.git`, leading `/`, `-`, `:`, `*`, `?`).
+ */
+export function sanitizeGitRevertPrefixes(allowedDirs = [], repoRoot) {
+  const safeRoot = resolveSafePath(repoRoot).replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!safeRoot) return [];
+  const normCase = (s) =>
+    process.platform === "darwin" || process.platform === "win32" ? s.toLowerCase() : s;
+  const nRoot = normCase(safeRoot);
+  const out = [];
+
+  for (const raw of allowedDirs || []) {
+    if (!raw || typeof raw !== "string") continue;
+    const stripped = raw
+      .replace(/\\/g, "/")
+      .trim()
+      .replace(/\/\*\*$/, "")
+      .replace(/\/\*$/, "")
+      .replace(/^\.\/+/, "");
+    if (!stripped) continue;
+    if (
+      stripped === "." ||
+      stripped === ".." ||
+      stripped.startsWith("/") ||
+      stripped.startsWith("-") ||
+      stripped.startsWith(":") ||
+      stripped.includes("*") ||
+      stripped.includes("?")
+    ) {
+      continue;
+    }
+    const clean = path.posix.normalize(stripped).replace(/\/+$/, "");
+    if (
+      !clean ||
+      clean === "." ||
+      clean === ".." ||
+      clean === ".git" ||
+      clean.startsWith(".git/") ||
+      clean.startsWith("../") ||
+      clean.startsWith("/") ||
+      clean.startsWith("-") ||
+      clean.startsWith(":") ||
+      clean.split("/").includes("..")
+    ) {
+      continue;
+    }
+    const absTarget = resolveSafePath(clean, safeRoot).replace(/\\/g, "/").replace(/\/+$/, "");
+    const nTarget = normCase(absTarget);
+    if (!nTarget || nTarget === nRoot || !nTarget.startsWith(nRoot + "/")) {
+      continue;
+    }
+    out.push(clean);
+  }
+  return [...new Set(out)];
+}
+
+/**
+ * Reverts uncommitted tracked modifications & untracked files strictly inside `allowedDirs`
+ * relative to `repoRoot`, while preserving any pre-existing dirty files recorded in `gitBaseline`.
+ */
+export async function revertUncommittedInScope(cwd, allowedDirs = [], gitBaseline = null) {
+  const repoRoot = gitBaseline?.repoRoot ? resolveSafePath(gitBaseline.repoRoot) : resolveSafePath(cwd);
+  if (!repoRoot) return [];
+  const cleanPrefixes = sanitizeGitRevertPrefixes(allowedDirs, repoRoot);
+  if (cleanPrefixes.length === 0) return [];
+
+  const dirtyHashes = gitBaseline?.dirtyHashes || {};
+  const reverted = [];
+
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      ["status", "--porcelain", "-uall", "-z", "--", ...cleanPrefixes],
+      { cwd: repoRoot }
+    );
+    const entries = stdout.split("\0").filter(Boolean);
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const xy = entry.slice(0, 2);
+      const relPath = entry.slice(3);
+      if (xy.startsWith("R") || xy.startsWith("C")) {
+        i += 1; // skip origin path in -z output
+      }
+      if (!relPath || Object.prototype.hasOwnProperty.call(dirtyHashes, relPath)) {
+        continue; // Preserve pre-existing dirty files!
+      }
+      if (relPath === ".git" || relPath.startsWith(".git/") || relPath.startsWith("-") || relPath.startsWith(":")) {
+        continue;
+      }
+      if (xy === "??") {
+        const full = resolveSafePath(relPath, repoRoot);
+        if (full && full.startsWith(repoRoot + path.sep)) {
+          fs.rmSync(full, { recursive: true, force: true });
+          reverted.push(relPath);
+        }
+      } else {
+        try {
+          await execFileAsync("git", ["checkout", "--", relPath], { cwd: repoRoot });
+          reverted.push(relPath);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore non-git or empty status
+  }
+
+  return reverted;
 }

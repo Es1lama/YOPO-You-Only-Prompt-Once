@@ -10,6 +10,11 @@ const execFileAsync = promisify(execFile);
 const TRASH_FILE_RE =
   /(?:^|\/)(?:utils|helpers|common|misc|shared_helpers)\.(?:go|ts|tsx|js|jsx|mjs)$|(?:_part\d+|_ext)\.(?:go|ts|tsx|js|jsx|mjs)$/i;
 
+const TEST_FILE_RE =
+  /(?:_test\.go|\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs)|(?:^|\/)test_[^/]+\.py|_test\.(?:py|rs))$/i;
+const TEST_SKIP_RE =
+  /(?:\b(?:t\.Skip|t\.Skipf|t\.SkipNow|it\.skip|test\.skip|describe\.skip|it\.only|test\.only|describe\.only|xit|xtest|xdescribe)\s*\(|@pytest\.mark\.skip|^\s*#\[ignore\])/m;
+
 function hashFileSync(filePath) {
   try {
     const stat = fs.lstatSync(filePath);
@@ -322,6 +327,8 @@ function runCommandAsync(cmd, cwd, timeoutMs) {
 export async function runDeterministicGates({
   cwd,
   allowedDirs = [],
+  peerAllowedDirs = [],
+  selfTouchedPaths = [],
   gateCommands = [],
   enableCharterChecks = true,
   gitBaseline = null,
@@ -331,9 +338,92 @@ export async function runDeterministicGates({
   const checks = [];
   const git = await inspectGitChanges(resolvedCwd, gitBaseline);
   const repoRoot = git.repoRoot || resolvedCwd;
-  const changedFiles = git.scopePaths;
-  const activeFiles = git.activePaths;
+  const roots = [resolvedCwd];
+  if (repoRoot && repoRoot !== resolvedCwd) roots.push(repoRoot);
+
+  // Separate concurrent sibling-task files in shared-repo multi-agent runs:
+  // A file belongs to a sibling task ONLY if it is NOT in this task's `allowedDirs`,
+  // was NOT touched/attempted by this task's own Codex worker (`selfTouchedPaths`),
+  // AND matches another active task's `peerAllowedDirs` in the exact same `repoRoot`.
+  const normSelf = new Set(
+    (selfTouchedPaths || [])
+      .map((p) => resolveSafePath(p, repoRoot).replace(/\\/g, "/"))
+      .filter(Boolean)
+  );
+  const siblingTaskFiles = [];
+  const changedFiles = [];
+  for (const rel of git.scopePaths) {
+    const abs = path.join(repoRoot, rel);
+    const canonAbs = resolveSafePath(abs).replace(/\\/g, "/");
+    if (
+      allowedDirs.length > 0 &&
+      peerAllowedDirs.length > 0 &&
+      !matchesAllowedPath(abs, allowedDirs, roots, resolvedCwd) &&
+      !normSelf.has(canonAbs) &&
+      matchesAllowedPath(abs, peerAllowedDirs, roots, resolvedCwd)
+    ) {
+      siblingTaskFiles.push(rel);
+      continue;
+    }
+    changedFiles.push(rel);
+  }
+
+  const siblingSet = new Set(siblingTaskFiles);
+  const activeFiles = git.activePaths.filter((rel) => !siblingSet.has(rel));
+  const activeSet = new Set(activeFiles);
   let outOfScopeFiles = [];
+  const testTamperingWarnings = [];
+
+  // Detect deleted test files or newly introduced test skip/only markers (diff `+` lines only!)
+  for (const rel of changedFiles) {
+    if (!TEST_FILE_RE.test(rel)) continue;
+    if (!activeSet.has(rel)) {
+      testTamperingWarnings.push(`Test file deleted: ${rel}`);
+      continue;
+    }
+    try {
+      let addedText = "";
+      if (git.isGitRepo) {
+        const baseRef = gitBaseline?.baseHead || "HEAD";
+        try {
+          const { stdout: diffOut } = await runGit(["diff", "--unified=0", baseRef, "--", rel], repoRoot);
+          if (diffOut.trim()) {
+            addedText = diffOut
+              .split("\n")
+              .filter((l) => l.startsWith("+") && !l.startsWith("+++"))
+              .map((l) => l.slice(1))
+              .join("\n");
+          } else {
+            // Untracked brand-new test file (no git diff against baseRef)
+            const { stdout: lsOut } = await runGit(["ls-files", "--", rel], repoRoot);
+            if (!lsOut.trim()) {
+              addedText = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+            }
+          }
+        } catch {
+          addedText = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+        }
+      } else {
+        addedText = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+      }
+      if (addedText && TEST_SKIP_RE.test(addedText)) {
+        testTamperingWarnings.push(`Newly added test skip/only marker in: ${rel}`);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (enableCharterChecks || testTamperingWarnings.length > 0) {
+    checks.push({
+      name: "test_integrity",
+      ok: testTamperingWarnings.length === 0,
+      detail:
+        testTamperingWarnings.length === 0
+          ? "No deleted tests or newly added skip/only markers"
+          : testTamperingWarnings.join("; "),
+    });
+  }
 
   // 1. Directory Scope Boundary Check (目录囚禁 — fail closed on git errors / non-git with allowedDirs)
   if (allowedDirs.length > 0) {
@@ -489,6 +579,7 @@ export async function runDeterministicGates({
     isGitRepo: git.isGitRepo,
     changedFiles,
     outOfScopeFiles,
+    testTamperingWarnings,
     allPassed,
     summary,
     checks,

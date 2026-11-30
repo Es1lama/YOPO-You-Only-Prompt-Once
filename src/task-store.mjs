@@ -33,7 +33,7 @@ export function createTask({
   enableCharterChecks = true,
   todos = [],
   wardenConvId = null,
-  createdBy = "parent", // "parent" | "mcp"
+  createdBy = "parent",
   gitBaseline = null,
 }) {
   if (!goal || !String(goal).trim()) throw new Error("goal is required");
@@ -59,6 +59,8 @@ export function createTask({
         criteria: item,
         status: "pending", // pending | in_progress | passed | blocked
         attempts: 0,
+        sessionResets: 0,
+        pitfallsToAvoid: [],
         gaps: [],
         lastGateOk: null,
         parentWaiveReason: null,
@@ -71,6 +73,8 @@ export function createTask({
       criteria: item.criteria || item.title || "",
       status: "pending",
       attempts: 0,
+      sessionResets: 0,
+      pitfallsToAvoid: [],
       gaps: [],
       lastGateOk: null,
       parentWaiveReason: null,
@@ -79,7 +83,7 @@ export function createTask({
   });
 
   const task = {
-    version: 2,
+    version: 3,
     id,
     createdBy,
     status: "active", // active | completed | blocked | failed
@@ -95,10 +99,13 @@ export function createTask({
     gitBaseline: gitBaseline || null,
     wardenConvId,
     codexThreadId: null,
+    archivedThreads: [],
     activeTurnId: null,
     activeTodoId: null,
+    pendingHumanNotes: [],
     todos: normalizedTodos,
     lastGateReport: null,
+    lastEvidenceReport: null,
     turns: [],
     blockers: [],
     createdAt: now,
@@ -139,14 +146,128 @@ export function listTasks() {
       goal: t.goal.slice(0, 120),
       progress: `${t.todos.filter((x) => x.status === "passed").length}/${t.todos.length}`,
       activeTodoId: t.activeTodoId,
+      codexThreadId: t.codexThreadId,
+      sessionResetCount: (t.archivedThreads || []).length,
+      hasEvidenceReport: Boolean(t.lastEvidenceReport),
       updatedAt: t.updatedAt,
-    }));
+    }))
+    .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
 }
 
 /**
- * Resolves the target Todo item under the YOPO Serial Todo Wall rule WITHOUT mutating yet,
- * so failed Codex dispatches don't leave inflated attempt counters.
+ * Collects `allowedDirs` of concurrent sibling YOPO tasks sharing the exact same `repoRoot` / `cwd`,
+ * plus any paths explicitly touched/attempted by `currentTask` across its own turns.
  */
+export function getSiblingScopeContext(currentTask, currentTurn = null) {
+  const dir = getTasksDir();
+  const curRepo = currentTask.gitBaseline?.repoRoot || currentTask.cwd;
+  const peerAllowedDirs = [];
+  for (const f of fs.readdirSync(dir)) {
+    if (!f.endsWith(".json")) continue;
+    const other = readJsonSafe(path.join(dir, f), null);
+    if (!other || other.id === currentTask.id) continue;
+    const otherRepo = other.gitBaseline?.repoRoot || other.cwd;
+    if (otherRepo === curRepo && Array.isArray(other.allowedDirs)) {
+      peerAllowedDirs.push(...other.allowedDirs);
+    }
+  }
+
+  const selfTouchedPaths = [];
+  for (const tr of currentTask.turns || []) {
+    if (Array.isArray(tr.touchedPaths)) selfTouchedPaths.push(...tr.touchedPaths);
+  }
+  if (currentTurn) {
+    for (const fc of currentTurn.fileChanges || []) {
+      if (fc?.path) selfTouchedPaths.push(fc.path);
+    }
+    for (const dec of currentTurn.declinedApprovals || []) {
+      if (Array.isArray(dec?.outOfScope)) selfTouchedPaths.push(...dec.outOfScope);
+    }
+  }
+  return {
+    peerAllowedDirs: [...new Set(peerAllowedDirs)],
+    selfTouchedPaths: [...new Set(selfTouchedPaths)],
+  };
+}
+
+export function addHumanNoteToTask(taskId, note, { switchProfile = null } = {}) {
+  const task = loadTask(taskId);
+  if (note && String(note).trim()) {
+    if (!Array.isArray(task.pendingHumanNotes)) task.pendingHumanNotes = [];
+    task.pendingHumanNotes.push({
+      ts: new Date().toISOString(),
+      text: String(note).trim().slice(0, 1000),
+    });
+  }
+  if (switchProfile) {
+    task.profile = String(switchProfile).trim();
+  }
+  return saveTask(task);
+}
+
+export function consumeHumanNotes(taskId) {
+  const task = loadTask(taskId);
+  const notes = Array.isArray(task.pendingHumanNotes) ? [...task.pendingHumanNotes] : [];
+  if (notes.length > 0) {
+    task.pendingHumanNotes = [];
+    saveTask(task);
+  }
+  return notes;
+}
+
+/**
+ * Clean-Slate Fresh Session Reset:
+ * Discards the polluted/looping Codex thread so the next dispatch starts in a brand-new
+ * zero-history Codex session, carrying forward ONLY concise `pitfallsToAvoid` notes!
+ */
+export function resetTaskCodexSession(taskId, { reason = "", pitfallsToAvoid = "", newProfile = null } = {}) {
+  const task = loadTask(taskId);
+  const now = new Date().toISOString();
+  const oldThreadId = task.codexThreadId;
+
+  if (!Array.isArray(task.archivedThreads)) task.archivedThreads = [];
+  task.archivedThreads.push({
+    threadId: oldThreadId || "pre-dispatch",
+    profile: task.profile,
+    archivedAt: now,
+    reason: String(reason || "Clean-slate reset due to context rot / thrashing").slice(0, 400),
+  });
+
+  task.codexThreadId = null;
+  task.activeTurnId = null;
+  if (newProfile) {
+    task.profile = String(newProfile).trim();
+  }
+
+  const activeTodo =
+    task.todos.find((t) => t.id === task.activeTodoId) ||
+    task.todos.find((t) => t.status === "in_progress") ||
+    task.todos.find((t) => t.status === "pending");
+  if (activeTodo) {
+    activeTodo.sessionResets = (activeTodo.sessionResets || 0) + 1;
+    activeTodo.lastGateOk = null;
+    const rawPitfalls = Array.isArray(pitfallsToAvoid) ? pitfallsToAvoid : [pitfallsToAvoid];
+    for (const item of rawPitfalls) {
+      const clean = String(item || "").trim();
+      if (!clean) continue;
+      if (!Array.isArray(activeTodo.pitfallsToAvoid)) activeTodo.pitfallsToAvoid = [];
+      activeTodo.pitfallsToAvoid.push(clean.slice(0, 600));
+    }
+    if (Array.isArray(activeTodo.pitfallsToAvoid) && activeTodo.pitfallsToAvoid.length > 8) {
+      activeTodo.pitfallsToAvoid = activeTodo.pitfallsToAvoid.slice(-8);
+    }
+    activeTodo.updatedAt = now;
+  }
+
+  saveTask(task);
+  return {
+    task,
+    archivedThreadId: oldThreadId,
+    resetCount: task.archivedThreads.length,
+    activeTodo,
+  };
+}
+
 export function resolveClaimableTodo(taskId, requestedTodoId = null) {
   const task = loadTask(taskId);
   const current = task.todos.find((t) => t.status === "in_progress");
@@ -177,10 +298,6 @@ export function resolveClaimableTodo(taskId, requestedTodoId = null) {
   return { task, todo: target, resumed: false };
 }
 
-/**
- * Commits the Todo claim and resets `lastGateOk = null` so stale gate passes
- * from prior Todos or prior attempts can never pass a new attempt.
- */
 export function claimTodoItem(taskId, requestedTodoId = null) {
   const { task, todo, resumed } = resolveClaimableTodo(taskId, requestedTodoId);
   todo.status = "in_progress";
@@ -206,9 +323,6 @@ export function attachGateReport(taskId, report) {
   return task;
 }
 
-/**
- * Parent-only CLI waiver (never exposed via MCP).
- */
 export function grantParentWaiver(taskId, todoId, reason) {
   if (!reason || !String(reason).trim()) throw new Error("Waiver reason is required");
   const task = loadTask(taskId);
@@ -290,7 +404,10 @@ export function appendTurnRecord(taskId, record) {
 }
 
 /**
- * Generates a strictly sanitized, bounded, pollution-free delivery report for the Parent Agent.
+ * Validates and builds the Human-Verifiable 4-Part Evidence Delivery Report (`v2`).
+ * Rejects vague "changed N files" reports on completed tasks when `changedFiles` exist
+ * unless `fileEvidences` concretely explains WHY changed, WHAT logic changed,
+ * WHY this approach was chosen, and OBSERVED verification effect!
  */
 export function buildSanitizedReport(taskId, opts = {}) {
   const task = loadTask(taskId);
@@ -299,13 +416,54 @@ export function buildSanitizedReport(taskId, opts = {}) {
   const allChanged = gate?.changedFiles || [];
   const allOutOfScope = gate?.outOfScopeFiles || [];
 
-  return {
-    schema: "yopo-warden.delivery-report.v1",
+  const rawEvidences = Array.isArray(opts.fileEvidences) ? opts.fileEvidences : [];
+  if (task.status === "completed" && allChanged.length > 0 && opts.requireEvidence !== false) {
+    if (rawEvidences.length === 0) {
+      throw new Error(
+        `EVIDENCE_REQUIRED: Task '${taskId}' modified ${allChanged.length} file(s) (${allChanged.slice(0, 5).join(", ")}), so 'fileEvidences' is required! Explain for each key file: whyChanged, whatChanged, whyThisApproach, and observedEffect (no vague 'updated N files' claims).`
+      );
+    }
+    for (const ev of rawEvidences) {
+      for (const field of ["file", "whyChanged", "whatChanged", "whyThisApproach", "observedEffect"]) {
+        if (!ev?.[field] || String(ev[field]).trim().length < 6) {
+          throw new Error(
+            `EVIDENCE_INCOMPLETE: fileEvidences entry for '${ev?.file || "unknown"}' is missing a substantive '${field}' explanation.`
+          );
+        }
+      }
+    }
+    const requiredTarget = allChanged.slice(0, 20);
+    const coveredRaw = rawEvidences
+      .map((ev) => String(ev.file || "").replace(/\\/g, "/").replace(/^\.\/+/, "").trim())
+      .filter(Boolean);
+    const missing = requiredTarget.filter((f) => {
+      const cleanF = String(f).replace(/\\/g, "/").replace(/^\.\/+/, "").trim();
+      return !coveredRaw.some((c) => cleanF === c || cleanF.endsWith("/" + c) || c.endsWith("/" + cleanF));
+    });
+    if (missing.length > 0) {
+      throw new Error(
+        `EVIDENCE_MISSING_FILES: fileEvidences must cover changed files with exact or path-qualified names (missing: ${missing.join(", ")}).`
+      );
+    }
+  }
+
+  const sanitizedEvidences = rawEvidences.slice(0, 50).map((ev) => ({
+    file: String(ev.file || "").slice(0, 240),
+    whyChanged: String(ev.whyChanged || "").slice(0, 500),
+    whatChanged: String(ev.whatChanged || "").slice(0, 700),
+    whyThisApproach: String(ev.whyThisApproach || "").slice(0, 500),
+    observedEffect: String(ev.observedEffect || "").slice(0, 600),
+    sessionTurnId: ev.sessionTurnId ? String(ev.sessionTurnId).slice(0, 80) : null,
+  }));
+
+  const report = {
+    schema: "yopo-warden.delivery-report.v2",
     taskId: task.id,
     status: task.status,
     goal: task.goal.slice(0, 800),
     cwd: task.cwd,
     profile: task.profile,
+    sessionResetsUsed: (task.archivedThreads || []).length,
     progress: {
       passed: passedCount,
       total: task.todos.length,
@@ -315,6 +473,7 @@ export function buildSanitizedReport(taskId, opts = {}) {
       title: String(t.title || "").slice(0, 200),
       status: t.status,
       attempts: t.attempts,
+      sessionResets: t.sessionResets || 0,
       gapCount: t.gaps.length,
       lastGateOk: t.lastGateOk,
       parentWaived: Boolean(t.parentWaiveReason),
@@ -323,6 +482,7 @@ export function buildSanitizedReport(taskId, opts = {}) {
     changedFiles: allChanged.slice(0, 50),
     totalOutOfScopeFiles: allOutOfScope.length,
     outOfScopeFiles: allOutOfScope.slice(0, 50),
+    fileEvidences: sanitizedEvidences,
     gates: gate
       ? {
           allPassed: gate.allPassed,
@@ -339,10 +499,14 @@ export function buildSanitizedReport(taskId, opts = {}) {
       todoId: b.todoId,
       reason: String(b.reason || "").slice(0, 400),
     })),
-    wardenSummary: String(opts.summary || "").slice(0, 1200),
+    wardenSummary: String(opts.summary || "").slice(0, 1500),
     contractQuestions: (Array.isArray(opts.contractQuestions) ? opts.contractQuestions : [])
       .slice(0, 10)
       .map((q) => String(q).slice(0, 400)),
     generatedAt: new Date().toISOString(),
   };
+
+  task.lastEvidenceReport = report;
+  saveTask(task);
+  return report;
 }

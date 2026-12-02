@@ -13,10 +13,16 @@ try {
         Start-Process explorer.exe -ArgumentList ("shell:AppsFolder\" + $package.PackageFamilyName + '!' + $app.Id)
     }
 
-    $mutex = [Threading.Mutex]::new($false, 'Local\YoPoContextReviewWindow')
-    try { $ownsWindow = $mutex.WaitOne(0) }
-    catch [Threading.AbandonedMutexException] { $ownsWindow = $true }
-    if (!$ownsWindow) {
+    # Reuse only this installation's default window. Explicit profiles open independently.
+    if (!$env:YOPO_HOME -and !$env:CODEX_HOME) {
+        $digest = [Security.Cryptography.SHA256]::Create()
+        try { $key = [BitConverter]::ToString($digest.ComputeHash([Text.Encoding]::UTF8.GetBytes($project.ToUpperInvariant()))) }
+        finally { $digest.Dispose() }
+        $mutex = [Threading.Mutex]::new($false, ('Local\YoPoContextReviewWindow-' + $key))
+        try { $ownsWindow = $mutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $ownsWindow = $true }
+    }
+    if ($mutex -and !$ownsWindow) {
         $shell = New-Object -ComObject WScript.Shell
         $processes = @(Get-CimInstance Win32_Process)
         $other = @($processes | Where-Object {

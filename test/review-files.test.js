@@ -3,7 +3,41 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { readReviewFiles } from '../src/review-files.js';
+
+test('Windows attachments accept actual 8.3 names and still reject junctions and private files', {skip:process.platform!=='win32'}, async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'yo-po long attachment fixture '));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const original=path.join(root,'public attachment.txt');
+  const privateFile=path.join(root,'credentials.json');
+  await fs.writeFile(original,'selected fixture');
+  await fs.writeFile(privateFile,'private fixture');
+  const script=[
+    "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'",
+    '$fso=New-Object -ComObject Scripting.FileSystemObject',
+    '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)',
+    "foreach ($n in 'public attachment.txt','credentials.json') { [Console]::WriteLine($fso.GetFile([IO.Path]::Combine($env:YOPO_SHORT_FIXTURE,$n)).ShortPath) }"
+  ].join('\n');
+  const shell=path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const [shortFile,shortPrivate]=execFileSync(shell,['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],{
+    encoding:'utf8',windowsHide:true,env:{...process.env,YOPO_SHORT_FIXTURE:root}
+  }).trim().split(/\r?\n/);
+  if (path.relative(shortFile,await fs.realpath(original))==='') return t.skip('8.3 names are disabled on the temporary volume');
+  const viaAlias=await readReviewFiles({selectedFiles:[shortFile,shortPrivate]});
+  assert.deepEqual(viaAlias.files.map(f=>f.text),['selected fixture'],JSON.stringify(viaAlias.omitted));
+  assert.equal(viaAlias.omitted.length,1);
+  assert.doesNotMatch(JSON.stringify(viaAlias),/private fixture/);
+
+  const junction=path.join(root,'LINK~1');
+  const target=path.join(root,'destination');
+  await fs.mkdir(target);
+  await fs.writeFile(path.join(target,'report.txt'),'redirected fixture');
+  await fs.symlink(target,junction,'junction');
+  const redirected=await readReviewFiles({selectedFiles:[path.join(path.dirname(shortFile),'LINK~1','report.txt')]});
+  assert.deepEqual(redirected.files,[]);
+  assert.match(redirected.omitted[0].reason,/文件链接/);
+});
 
 test('review files read actual named, attached and changed contents without scanning other files', async t=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'yo-po-files-'));

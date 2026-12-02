@@ -97,6 +97,24 @@ function decodeText(bytes) {
   } catch { throw Error('该文件不是可读取的文本或支持的图片、文档'); }
 }
 
+async function matchesSelectedPath(selected,real) {
+  if (path.relative(selected,real)==='') return true;
+  if (process.platform!=='win32') return false;
+  // realpath expands Windows short names and follows links. Accept a spelling
+  // difference only within one directory entry, with no link in the changed path.
+  while (path.relative(selected,real)!=='') {
+    const parent=path.dirname(selected), realParent=path.dirname(real);
+    if (parent===selected || realParent===real) return false;
+    const name=path.basename(selected);
+    if (name.toLowerCase()!==path.basename(real).toLowerCase() &&
+        !/^[^\s.]{1,8}(?:\.[^\s.]{1,3})?$/.test(name)) return false;
+    if ((await fs.lstat(selected)).isSymbolicLink()) return false;
+    selected=parent;
+    real=realParent;
+  }
+  return true;
+}
+
 export async function readReviewFiles({cwd,paths=[],attachments=[],requestedText='',selectedFiles=[],signal}={}) {
   const files=[], images=[], omitted=[];
   const pending=new Map();
@@ -125,7 +143,7 @@ export async function readReviewFiles({cwd,paths=[],attachments=[],requestedText
       if (!explicit && (!root || !inside(root,absolute))) throw Error('工作区外文件请用“添加文件”选取');
       if (protectedPath.test(absolute)) throw Error('凭据或应用私有文件');
       const real=await fs.realpath(absolute);
-      if (protectedPath.test(real) || (!explicit && !inside(root,real)) || (explicit && path.relative(absolute,real)!=='')) throw Error('文件链接超出所选范围');
+      if (protectedPath.test(real) || (!explicit && !inside(root,real)) || (explicit && !await matchesSelectedPath(absolute,real))) throw Error('文件链接超出所选范围');
       const stat=await fs.stat(real);
       if (!explicit && stat.nlink>1) throw Error('硬链接文件请用“添加文件”选取');
       const ext=path.extname(real).toLowerCase();

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
-function command(env) {
+export function command(env) {
   if (env.CODEX_BIN) return [env.CODEX_BIN, []];
   if (process.platform === 'win32') {
     for (const folder of (env.PATH || env.Path || '').split(path.delimiter)) {

@@ -85,6 +85,20 @@ test('each advertised provider reaches its expected review URL using both its nu
   }
 });
 
+test('setup can select the local Codex reviewer without requesting API settings',async()=>{
+  for (const choice of ['C','Codex','Codex（已有登录）']) {
+    const output=[];
+    let prompts=0;
+    const config=await promptConnection(async (_prompt,secret)=>{
+      assert.equal(++prompts,1,'local Codex should only need the menu choice');
+      assert.ok(!secret);
+      return choice;
+    },s=>output.push(s),async()=>assert.fail('local Codex should not fetch API models'));
+    assert.deepEqual(config,{format:'codex',model:'gpt-6-astra',effort:'max'});
+    assert.match(output.join('\n'),/C\. Codex（已有登录）/);
+  }
+});
+
 test('site, cloud resource and custom selections are resolved before asking for a hidden key',async()=>{
   const cases=[
     [['千问','2'],'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/'],

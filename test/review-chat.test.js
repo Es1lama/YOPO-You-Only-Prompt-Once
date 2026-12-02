@@ -121,3 +121,92 @@ test('a corrupted confirmed rule reports a failed audit without leaking the file
   assert.match(result.systemMessage,/未.*审查|未验收/);assert.doesNotMatch(result.systemMessage,/CORRUPT_SECRET/);
   assert.equal(result.decision,undefined);assert.equal(f.calls.length,count);
 });
+
+test('a directory combines live tasks and recent chats without repeating a linked chat',async t=>{
+  const f=await fixture(t);
+  await f.start('linked-chat','Linked task');
+  await f.start('local-task','Task missing from the Codex directory');
+  const linked=f.desk.list().find(row=>row.session===hash('linked-chat'));
+  const chats=f.desk.listChats([
+    {id:'recent-chat',title:'My recent chat',updatedAt:'2026-11-27T08:10:00.000Z',archived:false},
+    {id:'archived-chat',title:'My archived chat',updatedAt:'2026-11-26T08:10:00.000Z',archived:true},
+    {id:'invalid-timestamp',title:'Unreadable chat',updatedAt:'invalid',archived:false},
+    {id:'linked-chat',title:'Stale title',updatedAt:'2026-11-25T08:10:00.000Z',archived:false},
+    {id:'linked-chat',title:'Linked chat title',updatedAt:'2026-11-26T08:10:00.000Z',archived:false}
+  ]);
+  assert.equal(chats.length,4);
+  assert.deepEqual(new Set(chats.slice(0,2).map(row=>row.session)),new Set([hash('linked-chat'),hash('local-task')]));
+  assert.deepEqual(chats.find(row=>row.chatId==='linked-chat'),{...linked,chatId:'linked-chat',title:'Linked chat title'});
+  assert.deepEqual(chats.slice(2),[
+    {chatId:'recent-chat',goal:'My recent chat',phase:'chat',updatedAt:'2026-11-27T08:10:00.000Z',archived:false},
+    {chatId:'archived-chat',goal:'My archived chat',phase:'chat',updatedAt:'2026-11-26T08:10:00.000Z',archived:true}
+  ]);
+  assert.equal(f.desk.select(chats.find(row=>row.chatId==='linked-chat')).canApply,true);
+  assert.equal(f.desk.list().length,2);
+});
+
+test('a completed Codex chat can discuss a draft without sending its title or writing a rule',async t=>{
+  const f=await fixture(t,(kind,_system,p)=>kind==='review'?done(p):undefined);
+  const chatId='COMPLETED_CHAT_ID';
+  const target={chatId};
+  await f.start(chatId,'TASK_PRIVATE_GOAL');
+  const [completedTask]=f.desk.list();
+  await f.stop(chatId);
+  assert.throws(()=>f.desk.select(target));
+  const [chat]=f.desk.listChats([{id:chatId,title:'CHAT_PRIVATE_TITLE',updatedAt:'2026-11-27T08:10:00.000Z',archived:true}]);
+  assert.deepEqual(f.desk.select(chat),{phase:'chat',round:null,applied:{revision:0,text:''},canApply:false});
+  assert.deepEqual(await f.desk.send(target,'请核对表里的单位','draft'),{reply:'可以，只看足够的证据。',draft:'模型的建议（还未应用）'});
+  const request=f.calls.at(-1);
+  assert.equal(request.kind,'reviewChat');
+  assert.deepEqual(request.p,{mode:'draft',messages:[{role:'user',text:'请核对表里的单位'}]});
+  assert.doesNotMatch(JSON.stringify(request),/TASK_PRIVATE_GOAL|CHAT_PRIVATE_TITLE|COMPLETED_CHAT_ID|SECRET_EXCERPT/);
+  assert.throws(()=>f.desk.apply(target,'Try to apply a plain-chat draft'));
+  assert.throws(()=>f.desk.apply(completedTask,'Try to apply to an ended task'));
+  assert.equal(fs.existsSync(path.join(f.home,'sessions',completedTask.session,completedTask.run,'review-rule.json')),false);
+});
+
+test('a refresh keeps the ordinary chat selection read-only when the same chat starts a task',async t=>{
+  const f=await fixture(t);
+  const target={chatId:'new-chat'};
+  const chats=[{id:target.chatId,title:'New chat',updatedAt:'2026-11-27T08:10:00.000Z',archived:false}];
+  f.desk.listChats(chats);
+  f.desk.select(target);
+  const other=f.newDesk();
+  assert.throws(()=>other.select(target));
+  await f.desk.send(target,'讨论中的验收草案');
+  await f.start(target.chatId,'Task started after selecting its chat');
+  const [task]=f.desk.listChats(chats);
+  assert.equal(task.session,hash(target.chatId));
+  assert.throws(()=>f.desk.apply(target,'Must remain a draft'));
+  assert.throws(()=>f.desk.apply(task,'Must explicitly select the new run'));
+  await f.desk.send(target,'普通聊天仍然可以继续');
+  assert.equal(f.desk.select(task).canApply,true);
+  await f.desk.send(task,'为新任务重开讨论');
+  assert.deepEqual(f.calls.at(-1).p.messages,[{role:'user',text:'为新任务重开讨论'}]);
+  assert.equal(f.desk.apply(task,'Explicit approval for this run').revision,1);
+});
+
+test('ordinary chat replies are discarded if the selection or directory changes during a request',async t=>{
+  const started=deferred(),unblock=deferred();
+  let delayed=true;
+  const f=await fixture(t,async kind=>{
+    if(kind==='reviewChat' && delayed) {started.resolve();await unblock.promise;return {reply:'LATE',draft:'DO NOT APPLY'};}
+  });
+  const a={chatId:'first'},b={chatId:'second'};
+  const bRow={id:b.chatId,title:'Second',updatedAt:'2026-11-27T08:10:00.000Z',archived:false};
+  f.desk.listChats([{...bRow,id:a.chatId,title:'First'},bRow]);
+  f.desk.select(a);
+  const waiting=f.desk.send(a,'First chat only');
+  await started.promise;
+  f.desk.select(b);
+  delayed=false;
+  unblock.resolve();
+  await assert.rejects(waiting);
+  await f.desk.send(b,'Second chat only');
+  assert.deepEqual(f.calls.at(-1).p.messages,[{role:'user',text:'Second chat only'}]);
+  const pending=f.desk.send(b,'Do not return this when the directory removes it');
+  f.desk.listChats([]);
+  await assert.rejects(pending);
+  assert.throws(()=>f.desk.select(a));
+  assert.throws(()=>f.desk.select(b));
+});

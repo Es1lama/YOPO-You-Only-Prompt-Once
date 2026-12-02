@@ -24,7 +24,7 @@ YOPO (You Only Prompt Once) — Stop babysitting coding agents. A multi-model pa
 
 > 这是基于 Codex 原生 Hooks 的可运行实现。下方保留原有的设计说明与路线讨论。
 
-**Windows 审查对话。** 想直接和反重力的 Gemini 讨论，先在本机登录官方 Antigravity CLI，再双击 **反重力审查对话.cmd**。选中 Codex 聊天后，点 **发送** 才会用 ACP 把问题、相关前文和文件交给 Gemini。这个入口独立于自动审查的接口设置。**审查对话.cmd** 使用已配置的接口，**本地体验审查对话.cmd** 提供两个离线模拟任务。选中进行中的审查任务时，点 **应用到本任务** 可让你确认的草案在后续审查中生效。[安装、验收步骤与数据范围](docs/review-chat.md)
+**Windows 审查对话。** 想直接和反重力的 Gemini 讨论，先在本机登录官方 Antigravity CLI，再双击 **反重力审查对话.cmd**。选中 Codex 聊天后，点 **发送** 或 **整理为草案**，才会用 ACP 把问题、相关前文和文件交给 Gemini。这个入口独立于自动审查的接口设置。**审查对话.cmd** 使用已配置的接口，**本地体验审查对话.cmd** 提供两个离线模拟任务。选中进行中的审查任务时，点 **应用到本任务** 可让你确认的草案在后续审查中生效。[安装、验收步骤与数据范围](docs/review-chat.md)
 
 你在 Codex 里发任务，Codex 负责执行。Yo-po 把你的原始要求和本轮执行记录交给你选的模型审查。还有哪项没做到，审查模型就把缺项和下一轮的完整指令送回原聊天。当前项通过后，才开始下一项。
 
@@ -85,6 +85,22 @@ npm test
 `hook-status` 显示已保存的模型和 Codex 报告的启用、信任状态。安装器保留当前用户 `$CODEX_HOME/hooks.json` 中其他程序的 Hooks，运行文件位于 `~/.yo-po/runtime/`。桌面端和 CLI 使用同一配置目录时共享一次安装。更换电脑或使用独立 `CODEX_HOME` 时，在对应环境安装。升级若改变 Hook 定义，Codex 可能要求重新信任。
 
 安装 Codex CLI 后可运行 `node test/host-smoke.mjs`。它用临时配置三次启动真实 Codex。在两个项目中新开聊天，再恢复第一个聊天，验证同一份已保存的接口能自动派工、记录工具执行、退回和复审。两个模型端点均在本机模拟。独立运行可用 `node bin/yo-po.js try`，离线演示可用 `npm run demo`。[独立模式](docs/standalone.md) · [Codex Hooks](https://developers.openai.com/codex/hooks/) · [CC BY-NC 4.0 许可](LICENSE)
+
+## 在 Antigravity 里使用 YOPO Warden
+
+如果你平时在 Google Antigravity 里工作，可以安装 Es1lama 维护的 **YOPO Warden**。它把同一套协作思路带到反重力里：你把任务交给 Gemini，由 `codex-warden` 把具体模块派给 Codex，并跟进执行结果。[Warden 仓库与安装指南](https://github.com/Es1lama/yopo-warden#安装)
+
+准备 Node.js 20 或更高版本、Antigravity 的 `agy` 命令，以及可用的 Codex CLI 或兼容 API。在终端里运行以下两行。
+
+```sh
+git clone https://github.com/Es1lama/yopo-warden.git
+agy plugin install ./yopo-warden
+```
+
+安装后，在 **Antigravity 聊天框**里选择协作方式：
+
+- **`/teamwork`** 适合明确分工。例如输入 `/teamwork 让 codex-warden 给导出功能补测试，Gemini 复核结果。`
+- **`/swarm`** 适合把独立任务并行拆开。例如输入 `/swarm 让 codex-warden 实现导出，Gemini 同时准备使用示例。` Warden 随插件提供的 CLI 桥接器负责接通 Codex。
 
 ## 贡献者
 

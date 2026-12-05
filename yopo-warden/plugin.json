@@ -6,7 +6,7 @@
   "description": "Unified YOPO plugin for Google Antigravity: seamlessly take over open/existing Codex (GPT) sessions (auto resume or lossless fork when Desktop holds a lock), supervise tasks to completion with hard PreToolUse source-read isolation and automatic turn-end wakeup, release locks cleanly for instant Codex handback, and scale across multi-account slots, /teamwork, /swarm, and the local Web Dashboard (127.0.0.1:18990).",
   "author": "Es1lama / YOPO",
   "license": "MIT",
-  "repository": "https://github.com/Es1lama/yopo-warden",
+  "repository": "https://github.com/Es1lama/YOPO-You-Only-Prompt-Once",
   "logo": "assets/logo.svg",
   "keywords": [
     "yopo",

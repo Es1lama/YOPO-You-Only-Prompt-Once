@@ -12,8 +12,8 @@
 环境要求：Node.js 20+、Google Antigravity（Desktop / IDE / `agy` CLI），以及本机已登录的 `codex` CLI / 桌面端（或兼容 OpenAI API）。
 
 ```bash
-git clone https://github.com/Es1lama/yopo-warden.git
-agy plugin install ./yopo-warden
+git clone https://github.com/Es1lama/YOPO-You-Only-Prompt-Once.git
+agy plugin install ./YOPO-You-Only-Prompt-Once/yopo-warden
 ```
 
 ### 2. 日常怎么用？（统一 `/yopo` 技能入口，一句话即可）

@@ -1,0 +1,903 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YOPO Warden 控制台 — Agent 拓扑 · 多账号 Codex · Session 日志对账</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-alt: #263349;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-hover: #0ea5e9;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      background: #0b1120;
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: 0.3px; }
+    .brand span { font-size: 12px; color: var(--muted); }
+    .stats { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    .stat-pill {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+    }
+    nav.tabs {
+      display: flex;
+      gap: 8px;
+      padding: 12px 24px 0;
+      border-bottom: 1px solid var(--border);
+      background: #111a2e;
+      overflow-x: auto;
+    }
+    nav.tabs button {
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      border-bottom: 2px solid transparent;
+      padding: 10px 16px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    nav.tabs button.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+    main { max-width: 1360px; margin: 0 auto; padding: 20px 24px 60px; }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 16px; }
+    .split-task { display: grid; grid-template-columns: 320px 1fr; gap: 18px; }
+    @media (max-width: 900px) { .split-task { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .badge.isolated { background: rgba(239,68,68,0.18); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
+    .badge.readonly { background: rgba(245,158,11,0.18); color: #fcd34d; border: 1px solid rgba(245,158,11,0.4); }
+    .badge.normal { background: rgba(34,197,94,0.18); color: #86efac; border: 1px solid rgba(34,197,94,0.4); }
+    .badge.info { background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.35); }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+    input, select, textarea {
+      width: 100%;
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    textarea { min-height: 68px; resize: vertical; }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    button.btn {
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.btn:hover { border-color: var(--accent); }
+    button.btn.primary { background: var(--accent); color: #082f49; border-color: var(--accent); }
+    button.btn.primary:hover { background: var(--accent-hover); }
+    button.btn.danger { background: rgba(239,68,68,0.2); color: #fecaca; border-color: rgba(239,68,68,0.5); }
+    button.btn.warn { background: rgba(245,158,11,0.22); color: #fde68a; border-color: rgba(245,158,11,0.55); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
+    .cmd-box {
+      background: #090e1a;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin-top: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: #a5f3fc;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .muted { color: var(--muted); font-size: 12px; }
+    .task-item {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      margin-bottom: 8px;
+      cursor: pointer;
+      background: #162033;
+    }
+    .task-item.selected { border-color: var(--accent); background: #1e2f4d; }
+    .ev-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
+    @media (max-width: 700px) { .ev-grid { grid-template-columns: 1fr; } }
+    .ev-box { background: #131c2e; border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-size: 13px; }
+    .ev-box strong { display: block; color: var(--accent); font-size: 12px; margin-bottom: 4px; }
+    #toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: #0284c7;
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-size: 13px;
+      display: none;
+      z-index: 999;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div>
+        <h1>🛡️ YOPO Warden 本地总控台</h1>
+        <span>每个 Agent 独立自主开关 · Mac 3 种 Codex/API 接入 · Session 日志防欺骗对账 · 脏上下文一键重开</span>
+      </div>
+    </div>
+    <div class="stats">
+      <span class="stat-pill" id="stat-agents">Agent: 0</span>
+      <span class="stat-pill" id="stat-profiles">Codex 槽位: 0</span>
+      <span class="stat-pill" id="stat-tasks">任务墙: 0</span>
+      <button class="btn primary" onclick="refreshAll()">🔄 立即刷新</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="active" data-tab="tab-agents" onclick="switchTab('tab-agents')">1. Agent 框架拓扑与独立开关</button>
+    <button data-tab="tab-profiles" onclick="switchTab('tab-profiles')">2. Mac 三种 Codex / API 接入管理</button>
+    <button data-tab="tab-tasks" onclick="switchTab('tab-tasks')">3. Todo 墙 · Session 日志抓骗子 · 断尾重开</button>
+    <button data-tab="tab-reports" onclick="switchTab('tab-reports')">4. 四要素有理有据交付报告</button>
+  </nav>
+
+  <main>
+    <details class="card" open>
+      <summary>🚀 新手三步引导：聊累了一键接管 GPT · 挂机验收 · 无损交还 Codex</summary>
+      <p class="muted">① 在下方扫描并点选你正在打开/聊到一半的 Codex 会话（或直接在 Antigravity 对话框说“用 yopo 接管我刚才的会话”）；② Warden 硬性禁读业务源码，等 GPT 每轮结束自动追问验收并唤醒会话；③ 完工自动释放写锁（也可随时点「释放写锁」），切回 Codex 即可在原会话/接管会话无缝接着聊。</p>
+    </details>
+    <!-- TAB 1: Per-Agent Autonomous Configuration -->
+    <section id="tab-agents" class="tab-pane active">
+      <div class="card">
+        <h3><span>➕ 手动预配置或覆盖任意 Agent 规则</span><span class="muted">每个主/子 Agent 均可独立决定是否禁读源码、允许读哪些目录、绑定哪个 Codex 槽位</span></h3>
+        <div class="grid-3">
+          <div>
+            <label>Agent 会话 ID (conversationId)</label>
+            <input id="cfg-conv-id" placeholder="粘贴子 Agent 会话 ID" />
+          </div>
+          <div>
+            <label>备注名称（方便区分）</label>
+            <input id="cfg-label" placeholder="如：M4 财务账本监工" />
+          </div>
+          <div>
+            <label>独立工作模式</label>
+            <select id="cfg-mode">
+              <option value="ISOLATED">🔒 纯管 Codex 监工模式（硬性禁读项目源码）</option>
+              <option value="READ_ONLY">📂 受限只读模式（仅允许读下方指定目录）</option>
+              <option value="UNRESTRICTED">🔓 普通全放开 Agent（自由读写，不受限）</option>
+            </select>
+          </div>
+          <div>
+            <label>允许只读的目录（逗号分隔，仅受限只读模式生效）</label>
+            <input id="cfg-paths" placeholder="如：backend/internal/mod_finance/**" />
+          </div>
+          <div>
+            <label>放行时长（如 15m / 2h，留空则长期生效）</label>
+            <input id="cfg-ttl" placeholder="如：15m" />
+          </div>
+          <div>
+            <label>绑定专属 Codex / API 槽位</label>
+            <select id="cfg-profile"><option value="">（跟随任务默认槽位）</option></select>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="btn primary" onclick="submitAgentConfig()">💾 保存该 Agent 独立配置</button>
+        </div>
+      </div>
+
+      <h3 style="margin: 18px 0 10px;">当前识别到的全部 Agent 拓扑</h3>
+      <div id="agents-list" class="grid-2"></div>
+    </section>
+
+    <!-- TAB 2: 3 macOS Connection Modes -->
+    <section id="tab-profiles" class="tab-pane">
+      <div class="grid-3">
+        <!-- Mode 3: Multi-account persistent CODEX_HOME -->
+        <div class="card">
+          <h3><span>③ Mac 本地多账号持久 Profile</span><span class="badge info">你有 5 个账号推荐用这个</span></h3>
+          <p class="muted">为每个账号建独立文件夹（独立 auth.json 与数据库），复制登录命令登一次即可永久保持本地会话，并发绝不抢锁。</p>
+          <div class="btn-row">
+            <button class="btn primary" onclick="syncSystemManifest()">🔄 一键导入本机 .codex-profiles 槽位 (slot-1~4)</button>
+            <button class="btn warn" onclick="batchCreateFiveAccounts()">⚡ 一键生成 account-1~5 独立目录</button>
+          </div>
+          <label>或者单独新建槽位名</label>
+          <input id="p-acc-name" placeholder="如：account-1" />
+          <label>默认模型（可选，如 gpt-6.1-terra / gpt-6.1-sol）</label>
+          <input id="p-acc-model" placeholder="留空使用账号默认" />
+          <div class="btn-row">
+            <button class="btn primary" onclick="createAccountProfile()">➕ 创建独立本地账号槽位</button>
+          </div>
+        </div>
+
+        <!-- Mode 2: Upstream API -> Local Codex CLI -->
+        <div class="card">
+          <h3><span>② 上游 API 注入本机 Codex CLI</span><span class="badge readonly">中转 / sub2api 进原厂 CLI</span></h3>
+          <p class="muted">把你上游接来的 API（如本地 sub2api http://localhost:8080/v1）写进独立配置驱动本机原厂 codex 工具链，不污染 ~/.codex。</p>
+          <label>槽位名称</label>
+          <input id="p-up-name" placeholder="如：upstream-sub2api" />
+          <label>上游 API 地址 (Base URL)</label>
+          <input id="p-up-url" value="http://localhost:8080/v1" />
+          <label>API Key（仅保存在本机 0600 权限文件）或填环境变量名</label>
+          <input id="p-up-key" type="password" placeholder="直接粘贴 sk-...（或留空填下方环境变量名）" />
+          <input id="p-up-env" style="margin-top:6px" placeholder="或环境变量名，如 SUB2API_KEY" />
+          <label>模型名 & 协议</label>
+          <div style="display:flex;gap:8px">
+            <input id="p-up-model" placeholder="如：gpt-6.2-sol" />
+            <select id="p-up-wire" style="width:140px">
+              <option value="responses">responses</option>
+            </select>
+          </div>
+          <div class="btn-row">
+            <button class="btn primary" onclick="createUpstreamProfile()">➕ 添加上游 API → Codex 槽位</button>
+          </div>
+        </div>
+
+        <!-- Mode 1: Direct API Sub-Agent -->
+        <div class="card">
+          <h3><span>① 直连 API 子代理执行器</span><span class="badge normal">无需本机 Codex CLI</span></h3>
+          <p class="muted">直接调用兼容 OpenAI 的 API 作为执行子代理读写授权目录和跑测试，同样生成完整 Session 日志供监工核查。</p>
+          <label>槽位名称</label>
+          <input id="p-dir-name" placeholder="如：direct-openai" />
+          <label>API 地址 (Base URL)</label>
+          <input id="p-dir-url" value="http://localhost:8080/v1" />
+          <label>模型名称（必填）</label>
+          <input id="p-dir-model" placeholder="如：gpt-6.2-sol" />
+          <label>API Key（或下方环境变量名）</label>
+          <input id="p-dir-key" type="password" placeholder="粘贴 API Key" />
+          <input id="p-dir-env" style="margin-top:6px" placeholder="或环境变量名，如 OPENAI_API_KEY" />
+          <div class="btn-row">
+            <button class="btn primary" onclick="createDirectProfile()">➕ 添加直连 API 槽位</button>
+          </div>
+        </div>
+      </div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;margin:18px 0 10px;">
+        <h3 style="margin:0">已配置的全部 Codex / API 槽位</h3>
+        <button class="btn primary" onclick="runDoctorAll()">🩺 一键全部测活 (Doctor)</button>
+      </div>
+      <div id="doctor-output" style="display:none" class="cmd-box"></div>
+      <div id="profiles-list" class="grid-2" style="margin-top:12px"></div>
+    </section>
+
+    <!-- TAB 3: Todo Wall, Session Log Inspector & Clean-Slate Reset -->
+    <section id="tab-tasks" class="tab-pane">
+      <div class="card">
+        <h3>🎯 一键接管现有 Codex 会话 / 新建监督任务</h3>
+        <div class="grid-3">
+          <div><label>Profile</label><select id="takeover-profile"><option value="default">default</option></select></div>
+          <div><label>关键词</label><input id="session-query" placeholder="标题、目录或会话 ID" /></div>
+          <div class="btn-row" style="align-items:end"><button class="btn" onclick="scanSessions()">🔄 扫描本机现有 Codex 会话</button></div>
+        </div>
+        <div id="sessions-list"></div><div id="session-preview" class="cmd-box" style="display:none"></div>
+        <label>Goal</label><textarea id="takeover-goal" placeholder="描述监督任务目标"></textarea>
+        <label>Working Directory</label><input id="takeover-cwd" placeholder="选择会话后自动填入，也可填写工作区路径" />
+        <label>Takeover Mode</label><select id="takeover-mode"><option value="auto">auto（推荐）</option><option value="fork">fork</option><option value="resume">resume</option></select>
+        <label>Gate Command（可选）</label><input id="takeover-gate" placeholder="npm test" />
+        <label>Allowed Glob（可选）</label><input id="takeover-allowed" placeholder="src/**" />
+        <input id="adopt-thread-id" type="hidden"><input id="adopt-thread-title" type="hidden">
+        <div class="btn-row"><button class="btn primary" onclick="createTakeoverTask()">🚀 创建接管任务</button><button class="btn" onclick="clearTakeoverSelection()">清除会话选择，从零创建</button></div>
+      </div>
+      <div class="split-task">
+        <div>
+          <div class="card">
+            <h3>任务列表</h3>
+            <div id="tasks-sidebar"></div>
+          </div>
+        </div>
+        <div id="task-detail-pane">
+          <div class="card"><span class="muted">请在左侧选择一个任务查看 Todo 墙、Codex 真实 Session 日志与断尾重开操作。</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: 4-Part Evidence-Backed Delivery Reports -->
+    <section id="tab-reports" class="tab-pane">
+      <div class="card">
+        <h3><span>📋 人可核查的四要素交付报告（专治“改了几个文件几行代码”的空洞糊弄）</span></h3>
+        <p class="muted">每份完成交付单必须对修改文件逐一交代：① 为什么要改、② 具体改了哪些逻辑细节、③ 为什么要这么改、④ 实际运行观察到的验证效果，并关联对应的 Session 日志轮次。</p>
+      </div>
+      <div id="reports-list"></div>
+    </section>
+  </main>
+
+  <div id="toast"></div>
+
+  <script>
+    const CSRF_TOKEN = "__YOPO_CSRF_TOKEN__";
+    let state = { agents: [], profiles: [], tasks: [], selectedTaskId: null, selectedTaskDetail: null };
+
+    function toast(msg, isErr = false) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.background = isErr ? "#dc2626" : "#0284c7";
+      el.style.display = "block";
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => { el.style.display = "none"; }, 3500);
+    }
+
+    function esc(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    async function api(path, body = null) {
+      const opts = { headers: { "X-Yopo-Csrf": CSRF_TOKEN } };
+      if (body !== null) {
+        opts.method = "POST";
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(path, opts);
+      const data = await res.json();
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      return data;
+    }
+
+    function switchTab(id) {
+      document.querySelectorAll("nav.tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === id));
+      document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === id));
+    }
+
+    async function refreshAll() {
+      try {
+        const data = await api("/api/overview");
+        state.agents = data.agents || [];
+        state.profiles = data.profiles || [];
+        state.tasks = data.tasks || [];
+        document.getElementById("stat-agents").textContent = `Agent: ${state.agents.length}`;
+        document.getElementById("stat-profiles").textContent = `Codex 槽位: ${state.profiles.length}`;
+        document.getElementById("stat-tasks").textContent = `任务墙: ${state.tasks.length}`;
+        renderProfileSelects();
+        renderAgents();
+        renderProfiles();
+        renderTasksSidebar();
+        if (!state.selectedTaskId && state.tasks.length > 0) {
+          state.selectedTaskId = state.tasks[0].id;
+        }
+        if (state.selectedTaskId) {
+          await loadTaskDetail(state.selectedTaskId);
+        } else {
+          renderReports([]);
+        }
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    function renderProfileSelects() {
+      const sel = document.getElementById("cfg-profile");
+      const cur = sel.value;
+      sel.innerHTML = `<option value="">（跟随任务默认槽位）</option>` +
+        state.profiles.map((p) => `<option value="${esc(p.name)}">${esc(p.name)} (${esc(p.kind)})</option>`).join("");
+      sel.value = cur;
+      const takeover = document.getElementById("takeover-profile");
+      if (takeover) takeover.innerHTML = `<option value="default">default</option>` + state.profiles.map((p) => `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join("");
+    }
+
+    async function scanSessions() {
+      try {
+        const params = new URLSearchParams({ profile: document.getElementById("takeover-profile").value, query: document.getElementById("session-query").value });
+        const data = await api(`/api/codex/sessions?${params}`);
+        document.getElementById("sessions-list").innerHTML = (data.sessions || []).map((s, i) => `<div class="card"><strong>${esc(s.title)}</strong><div class="muted mono">${esc(s.cwd)} · ${esc(s.updatedAt || "")}</div><span class="badge ${s.isBusy ? "readonly" : "normal"}">${s.isBusy ? "🟡 桌面端打开中 · 自动克隆上下文无感接管 (fork)" : "🟢 空闲 · 原地接管 (resume)"}</span><div class="btn-row"><button class="btn" onclick="previewSession(${i})">👁 预览最近对话</button><button class="btn primary" onclick="chooseSession(${i})">⚡ 选此会话接管</button></div></div>`).join("") || `<p class="muted">没有找到会话</p>`;
+        window.scannedSessions = data.sessions || [];
+      } catch (e) { toast(e.message, true); }
+    }
+    async function previewSession(index) {
+      try { const s = window.scannedSessions[index]; const data = await api(`/api/codex/sessions/context?profile=${encodeURIComponent(document.getElementById("takeover-profile").value)}&threadId=${encodeURIComponent(s.threadId)}`); const box = document.getElementById("session-preview"); box.style.display = "block"; box.innerHTML = (data.context.messages || []).map((m) => `<div><strong>${esc(m.role)}</strong><pre>${esc(m.text)}</pre></div>`).join(""); } catch (e) { toast(e.message, true); }
+    }
+    function chooseSession(i) { const s = window.scannedSessions[i]; document.getElementById("adopt-thread-id").value = s.threadId; document.getElementById("adopt-thread-title").value = s.title; document.getElementById("takeover-cwd").value = s.cwd; toast("已选择会话"); }
+    function clearTakeoverSelection() { document.getElementById("adopt-thread-id").value = ""; document.getElementById("adopt-thread-title").value = ""; }
+    async function createTakeoverTask() {
+      try { const task = (await api("/api/tasks/create", { goal: document.getElementById("takeover-goal").value, cwd: document.getElementById("takeover-cwd").value, profile: document.getElementById("takeover-profile").value, takeoverMode: document.getElementById("takeover-mode").value, adoptThreadId: document.getElementById("adopt-thread-id").value || undefined, adoptThreadTitle: document.getElementById("adopt-thread-title").value || undefined, gateCommands: document.getElementById("takeover-gate").value ? [document.getElementById("takeover-gate").value] : [], allowedDirs: document.getElementById("takeover-allowed").value ? [document.getElementById("takeover-allowed").value] : [] })).task; toast("接管任务已创建"); state.selectedTaskId = task.id; await refreshAll(); } catch (e) { toast(e.message, true); }
+    }
+
+    function renderAgents() {
+      const box = document.getElementById("agents-list");
+      if (state.agents.length === 0) {
+        box.innerHTML = `<div class="card"><span class="muted">暂无活跃记录。当你在 Antigravity 中对话或派发子 Agent 时会自动出现在这里。</span></div>`;
+        return;
+      }
+      box.innerHTML = state.agents.map((a) => {
+        const modeBadge =
+          a.effectiveMode === "ISOLATED"
+            ? `<span class="badge isolated">🔒 纯管 Codex · 禁读项目源码</span>`
+            : a.effectiveMode === "READ_ONLY"
+            ? `<span class="badge readonly">📂 指定目录只读</span>`
+            : `<span class="badge normal">🔓 普通全放开 Agent</span>`;
+        const profOpts = `<option value="">（默认槽位）</option>` +
+          state.profiles.map((p) => `<option value="${esc(p.name)}" ${a.assignedProfile === p.name ? "selected" : ""}>${esc(p.name)}</option>`).join("");
+        return `
+          <div class="card">
+            <h3>
+              <span>${esc(a.label || a.conversationId.slice(0, 8))} <small class="muted">[${esc(a.orchestrationKind || "agent")}]</small></span>
+              ${modeBadge}
+            </h3>
+            <div class="mono muted">会话 ID: ${esc(a.conversationId)}</div>
+            ${a.parentConvId ? `<div class="mono muted">父 Agent: ${esc(a.parentConvId)}</div>` : ""}
+            ${a.taskId ? `<div class="muted">绑定任务: <strong>${esc(a.taskId)}</strong></div>` : ""}
+            ${a.allowedPaths?.length ? `<div class="muted">允许只读目录: <span class="mono">${esc(a.allowedPaths.join(", "))}</span></div>` : ""}
+            ${a.expiresAt ? `<div class="muted">权限到期: ${esc(a.expiresAt)}</div>` : ""}
+            <label>绑定 Codex 槽位</label>
+            <select onchange="quickSetAgentProfile('${esc(a.conversationId)}', '${esc(a.effectiveMode)}', this.value)">${profOpts}</select>
+            <div class="btn-row">
+              <button class="btn danger" onclick="quickSetMode('${esc(a.conversationId)}', 'ISOLATED')">🔒 设为禁读源码监工</button>
+              <button class="btn warn" onclick="promptGrantPaths('${esc(a.conversationId)}')">📂 临时放行指定目录</button>
+              <button class="btn" onclick="quickSetMode('${esc(a.conversationId)}', 'UNRESTRICTED')">🔓 设为普通无限制 Agent</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function submitAgentConfig() {
+      try {
+        const conversationId = document.getElementById("cfg-conv-id").value.trim();
+        const label = document.getElementById("cfg-label").value.trim();
+        const mode = document.getElementById("cfg-mode").value;
+        const pathsRaw = document.getElementById("cfg-paths").value.trim();
+        const ttl = document.getElementById("cfg-ttl").value.trim();
+        const assignedProfile = document.getElementById("cfg-profile").value;
+        await api("/api/agents/configure", {
+          conversationId,
+          label: label || undefined,
+          mode,
+          allowedPaths: pathsRaw ? pathsRaw.split(",").map((s) => s.trim()).filter(Boolean) : [],
+          allowAllRead: mode === "READ_ONLY" && !pathsRaw,
+          ttl: ttl || null,
+          noExpire: !ttl,
+          assignedProfile: assignedProfile || null,
+        });
+        toast("已保存该 Agent 的独立配置");
+        await refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    async function quickSetMode(conversationId, mode) {
+      try {
+        await api("/api/agents/configure", { conversationId, mode });
+        toast(`已切换为 ${mode}`);
+        await refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    async function quickSetAgentProfile(conversationId, currentMode, assignedProfile) {
+      try {
+        await api("/api/agents/configure", { conversationId, mode: currentMode, assignedProfile });
+        toast("已更新绑定的 Codex 槽位");
+        await refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    async function promptGrantPaths(conversationId) {
+      const paths = window.prompt("请输入临时允许只读的目录（逗号分隔，留空则临时允许全仓只读 15 分钟）：", "backend/internal/**");
+      if (paths === null) return;
+      try {
+        const list = paths.split(",").map((s) => s.trim()).filter(Boolean);
+        await api("/api/agents/configure", {
+          conversationId,
+          mode: "READ_ONLY",
+          allowedPaths: list,
+          allowAllRead: list.length === 0,
+          ttl: "15m",
+        });
+        toast("已放行只读权限（15 分钟自动收回）");
+        await refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    function renderProfiles() {
+      const box = document.getElementById("profiles-list");
+      const kindLabel = {
+        local_account: "③ Mac 本地独立持久账号",
+        upstream_codex: "② 上游 API → 本机 Codex CLI",
+        direct_api: "① 直连 API 子代理",
+      };
+      box.innerHTML = state.profiles.map((p) => {
+        const authBadge =
+          p.kind === "local_account"
+            ? p.authExists
+              ? `<span class="badge normal">✅ 已登录持久会话</span>`
+              : `<span class="badge readonly">⏳ 待运行下方登录命令</span>`
+            : p.apiKeyConfigured
+            ? `<span class="badge normal">✅ API Key 已就绪</span>`
+            : `<span class="badge isolated">⚠️ 未检测到 API Key</span>`;
+
+        return `
+          <div class="card">
+            <h3>
+              <span>${esc(p.name)} ${p.isDefault ? `<span class="badge info">默认</span>` : ""}</span>
+              ${authBadge}
+            </h3>
+            <div class="muted">${esc(kindLabel[p.kind] || p.kind)} · ${esc(p.description || "")}</div>
+            ${p.codexHome ? `<div class="mono muted" style="margin-top:4px">目录: ${esc(p.codexHome)}</div>` : ""}
+            ${p.baseUrl ? `<div class="mono muted">API: ${esc(p.baseUrl)} (${esc(p.wireApi || "responses")})</div>` : ""}
+            ${p.model ? `<div class="muted">指定模型: <span class="mono">${esc(p.model)}</span></div>` : ""}
+            ${p.loginCommand ? `<div class="cmd-box">${esc(p.loginCommand)}</div>` : ""}
+            <div class="btn-row">
+              ${p.loginCommand ? `<button class="btn" data-cmd="${esc(p.loginCommand)}" onclick="copyText(this.dataset.cmd)">📋 复制终端登录命令</button>` : ""}
+              <button class="btn" onclick="runDoctorOne('${esc(p.name)}')">🩺 测活</button>
+              ${!p.isDefault ? `<button class="btn" onclick="makeDefaultProfile('${esc(p.name)}')">⭐ 设为默认</button>` : ""}
+              ${p.name !== "default" ? `<button class="btn danger" onclick="deleteProfile('${esc(p.name)}')">🗑 删除</button>` : ""}
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function copyText(txt) {
+      navigator.clipboard?.writeText(txt);
+      toast("已复制到剪贴板，粘到终端执行一次即可永久登录！");
+    }
+
+    async function syncSystemManifest() {
+      try {
+        const res = await api("/api/profiles/sync-manifest", {});
+        toast(`已同步导入 ${res.synced || 0} 个本机物理隔离槽位`);
+        await refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    async function batchCreateFiveAccounts() {
+      try {
+        await api("/api/profiles/batch-accounts", { count: 5, prefix: "account" });
+        toast("已生成 account-1 ~ account-5 五个独立本地槽位！");
+        await refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    async function createAccountProfile() {
+      try {
+        await api("/api/profiles/create", {
+          kind: "local_account",
+          name: document.getElementById("p-acc-name").value.trim(),
+          model: document.getElementById("p-acc-model").value.trim() || null,
+        });
+        toast("独立账号槽位创建成功");
+        await refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    async function createUpstreamProfile() {
+      try {
+        await api("/api/profiles/create", {
+          kind: "upstream_codex",
+          name: document.getElementById("p-up-name").value.trim(),
+          baseUrl: document.getElementById("p-up-url").value.trim(),
+          apiKey: document.getElementById("p-up-key").value.trim() || null,
+          apiKeyEnv: document.getElementById("p-up-env").value.trim() || null,
+          model: document.getElementById("p-up-model").value.trim() || null,
+          wireApi: document.getElementById("p-up-wire").value,
+        });
+        toast("上游 API → Codex 槽位添加成功");
+        await refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    async function createDirectProfile() {
+      try {
+        await api("/api/profiles/create", {
+          kind: "direct_api",
+          name: document.getElementById("p-dir-name").value.trim(),
+          baseUrl: document.getElementById("p-dir-url").value.trim(),
+          model: document.getElementById("p-dir-model").value.trim(),
+          apiKey: document.getElementById("p-dir-key").value.trim() || null,
+          apiKeyEnv: document.getElementById("p-dir-env").value.trim() || null,
+        });
+        toast("直连 API 槽位添加成功");
+        await refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    async function makeDefaultProfile(name) {
+      try {
+        await api("/api/profiles/set-default", { name });
+        toast(`已将 ${name} 设为默认槽位`);
+        await refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    async function deleteProfile(name) {
+      try {
+        await api("/api/profiles/remove", { name });
+        toast(`已删除槽位 ${name}`);
+        await refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    async function runDoctorAll() {
+      const box = document.getElementById("doctor-output");
+      box.style.display = "block";
+      box.textContent = "正在测活全部槽位...";
+      try {
+        const res = await api("/api/profiles/doctor", {});
+        box.textContent = JSON.stringify(res.results, null, 2);
+      } catch (e) {
+        box.textContent = "Error: " + e.message;
+      }
+    }
+
+    async function runDoctorOne(name) {
+      const box = document.getElementById("doctor-output");
+      box.style.display = "block";
+      box.textContent = `正在测活 ${name}...`;
+      try {
+        const res = await api("/api/profiles/doctor", { name });
+        box.textContent = JSON.stringify(res.results, null, 2);
+      } catch (e) {
+        box.textContent = "Error: " + e.message;
+      }
+    }
+
+    function renderTasksSidebar() {
+      const box = document.getElementById("tasks-sidebar");
+      if (state.tasks.length === 0) {
+        box.innerHTML = `<span class="muted">暂无任务记录。</span>`;
+        return;
+      }
+      box.innerHTML = state.tasks.map((t) => `
+        <div class="task-item ${state.selectedTaskId === t.id ? "selected" : ""}" onclick="selectTask('${esc(t.id)}')">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong>${esc(t.id)}</strong>
+            <span class="badge ${t.status === "completed" ? "normal" : t.status === "blocked" ? "isolated" : "info"}">${esc(t.status)} · ${esc(t.progress)}</span>
+          </div>
+          <div class="muted" style="margin-top:4px">${esc(t.goal)}</div>
+          <div class="muted mono" style="margin-top:4px">槽位: ${esc(t.profile)} · 重开会话: ${t.sessionResetCount || 0} 次</div>
+        </div>
+      `).join("");
+    }
+
+    async function selectTask(taskId) {
+      state.selectedTaskId = taskId;
+      renderTasksSidebar();
+      await loadTaskDetail(taskId);
+    }
+
+    async function loadTaskDetail(taskId) {
+      try {
+        const data = await api(`/api/tasks/${encodeURIComponent(taskId)}`);
+        state.selectedTaskDetail = data;
+        renderTaskDetail(data.task, data.sessionLogs || []);
+        renderReports(data.task?.lastEvidenceReport ? [data.task.lastEvidenceReport] : []);
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    function renderTaskDetail(task, logs) {
+      const pane = document.getElementById("task-detail-pane");
+      if (!task) return;
+
+      const todosHtml = (task.todos || []).map((td) => `
+        <div style="padding:8px 10px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px;background:#131c2e">
+          <div style="display:flex;justify-content:space-between">
+            <span><strong>${esc(td.id)}</strong>: ${esc(td.title)}</span>
+            <span class="badge ${td.status === "passed" ? "normal" : td.status === "in_progress" ? "readonly" : "info"}">${esc(td.status)} (第 ${td.attempts} 轮 / 重开 ${td.sessionResets || 0} 次)</span>
+          </div>
+          ${td.gaps?.length ? `<div class="muted" style="margin-top:4px;color:#fca5a5">最近打回原因: ${esc(td.gaps[td.gaps.length - 1].reason)}</div>` : ""}
+        </div>
+      `).join("");
+
+      const logsHtml = logs.length === 0
+        ? `<span class="muted">尚无 Session 日志记录。</span>`
+        : logs.slice().reverse().map((lg) => {
+            if (lg.type === "fresh_session_reset") {
+              return `
+                <div class="card" style="border-color:#f59e0b">
+                  <h3><span>🔥 已执行「丢弃脏上下文 · 重开零历史新会话」(#${lg.resetCount})</span><span class="muted">${esc(lg.recordedAt)}</span></h3>
+                  <div class="muted">丢弃旧会话: <span class="mono">${esc(lg.archivedThreadId || "none")}</span></div>
+                  <div class="muted">原因: ${esc(lg.reason)}</div>
+                  <div class="cmd-box">带入新会话的避坑禁令：${esc(lg.pitfallsToAvoid)}</div>
+                </div>
+              `;
+            }
+            const flags = (lg.failureModes || []).map((f) => `<span class="badge isolated" style="margin-right:6px">${esc(f.code)}: ${esc(f.detail)}</span>`).join("");
+            const cmds = (lg.commands || []).map((c) => `$ ${c.command}  [exit=${c.exitCode}]\n${c.outputSnippet || ""}`).join("\n---\n");
+            return `
+              <div class="card" id="turn-${esc(lg.turnId)}">
+                <h3>
+                  <span>Turn <span class="mono">${esc(lg.turnId)}</span> · Todo ${esc(lg.todoId || "-")} 第 ${lg.attempt || 1} 轮</span>
+                  <span class="badge ${lg.gateAllPassed ? "normal" : "isolated"}">${esc(lg.gateSummary || lg.status)}</span>
+                </h3>
+                ${flags ? `<div style="margin-bottom:8px">${flags}</div>` : ""}
+                ${lg.reasoningLog?.length ? `<label>🧠 Codex 思考轨迹摘要</label><div class="cmd-box">${esc(lg.reasoningLog.join("\n---\n"))}</div>` : ""}
+                <label>💻 Session 日志真实执行的命令与输出 (${(lg.commands || []).length} 条)</label>
+                <div class="cmd-box">${esc(cmds || "（本轮未执行任何命令！）")}</div>
+                <label>🗣️ Codex 提交的口头汇报</label>
+                <div class="cmd-box" style="color:#e2e8f0">${esc(lg.codexMessage || "（空回复）")}</div>
+              </div>
+            `;
+          }).join("");
+      const terminal = ["completed", "blocked", "failed"].includes(task.status);
+      const actualMode = task.effectiveTakeoverMode || task.resolvedTakeoverMode || task.takeoverResolution || task.takeoverApplied || (task.forkedFromAdoptedThread ? "fork" : null) || (task.codexThreadId && task.codexThreadId !== task.adoptedFromThreadId ? "fork" : task.adoptedFromThreadId ? "resume" : null);
+      const adoptedTitle = task.adoptedFromThreadTitle || task.adoptedThreadTitle || task.adoptThreadTitle || task.adoptedFromThreadId;
+      const takeoverHtml = task.adoptedFromThreadId ? `<div class="card"><h3>会话接管信息</h3><div>接管自原会话：${esc(adoptedTitle)} <span class="mono">(${esc(task.adoptedFromThreadId)})</span></div><div>接管策略：${esc(task.takeoverMode || "auto")}</div><div>实际生效：${actualMode === "fork" ? "桌面端占锁自动 Fork" : actualMode === "resume" ? "原地续接" : "等待分配会话"}</div><div>会话锁状态：${task.sessionReleased || terminal ? "已释放可回 Codex 续聊" : "监督中"}</div>${!task.sessionReleased && !terminal ? `<div class="btn-row"><button class="btn warn" onclick="releaseTaskSession('${esc(task.id)}')">🔓 释放会话写锁 · 交还 Codex 手动续聊</button></div>` : ""}</div>` : "";
+
+      pane.innerHTML = `
+        <div class="card">
+          <h3><span>任务契约：${esc(task.id)}</span><span class="mono muted">当前会话: ${esc(task.codexThreadId || "（干净待新建）")}</span></h3>
+          <div class="muted">目标: ${esc(task.goal)}</div>
+          <div class="muted mono">工作区: ${esc(task.cwd)} | 授权范围: ${esc((task.allowedDirs || []).join(", ") || "全工作区")}</div>
+          ${takeoverHtml}
+          <h4 style="margin:12px 0 6px;font-size:13px">Todo 墙串行进度</h4>
+          ${todosHtml}
+
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px">
+            <div style="background:#131c2e;padding:12px;border-radius:8px;border:1px solid var(--border)">
+              <strong>💬 顺手给下一轮塞一句人工要求</strong>
+              <textarea id="human-note-input" placeholder="如：不要动公共接口签名，把错误原因写进返回说明里"></textarea>
+              <div class="btn-row">
+                <button class="btn primary" onclick="sendHumanNote('${esc(task.id)}')">➕ 加入下一轮必办要求</button>
+              </div>
+            </div>
+            <div style="background:rgba(245,158,11,0.08);padding:12px;border-radius:8px;border:1px solid rgba(245,158,11,0.4)">
+              <strong style="color:#fde68a">🔥 Codex 乱跑 / 上下文太长变笨？断尾重开！</strong>
+              <textarea id="reset-pitfalls-input" placeholder="写一句前车之鉴带给新会话（如：不要改 utils，直接修 calc.mjs 的边界判断）"></textarea>
+              <label style="display:flex;align-items:center;gap:6px;margin-top:6px">
+                <input type="checkbox" id="reset-revert-chk" style="width:auto" /> 同时回滚授权目录内未提交的半成品脏改动
+              </label>
+              <div class="btn-row">
+                <button class="btn warn" onclick="triggerFreshReset('${esc(task.id)}')">🔥 丢弃旧会话 · 下轮用零历史干净新会话重跑</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <h3 style="margin:16px 0 8px">🔍 Codex 真实 Session 日志对账时间线（不看源码也能一眼识破骗局）</h3>
+        ${logsHtml}
+      `;
+    }
+
+    async function releaseTaskSession(taskId) {
+      try { await api("/api/tasks/release", { taskId }); toast("写锁已释放，可以切回 Codex 续聊"); await loadTaskDetail(taskId); await refreshAll(); } catch (e) { toast(e.message, true); }
+    }
+
+    async function sendHumanNote(taskId) {
+      try {
+        const note = document.getElementById("human-note-input").value.trim();
+        if (!note) return toast("请输入补充要求内容", true);
+        await api("/api/tasks/note", { taskId, note });
+        document.getElementById("human-note-input").value = "";
+        toast("已加入任务队列，下一轮派发给 Codex 时自动置顶生效！");
+        await loadTaskDetail(taskId);
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    async function triggerFreshReset(taskId) {
+      try {
+        const pitfallsToAvoid = document.getElementById("reset-pitfalls-input").value.trim();
+        const revertUncommittedInScope = document.getElementById("reset-revert-chk").checked;
+        await api("/api/tasks/fresh-reset", {
+          taskId,
+          reason: "用户在本地控制台手动触发断尾重开干净新会话",
+          pitfallsToAvoid: pitfallsToAvoid || "保持改动最小化，严格按要求逐项验证并如实汇报细节。",
+          revertUncommittedInScope,
+        });
+        toast("已丢弃脏会话！下一轮将在零历史干净 Codex 会话中直接运行。");
+        await refreshAll();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    function jumpToSessionTurn(turnId) {
+      switchTab("tab-tasks");
+      setTimeout(() => {
+        const el = document.getElementById(`turn-${turnId}`);
+        if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 80);
+    }
+
+    function renderReports(reports) {
+      const box = document.getElementById("reports-list");
+      if (!reports || reports.length === 0) {
+        box.innerHTML = `<div class="card"><span class="muted">当前选中任务尚未生成交付报告（在左侧选中已完成任务即可展示）。</span></div>`;
+        return;
+      }
+      box.innerHTML = reports.map((r) => `
+        <div class="card">
+          <h3>
+            <span>交付单：${esc(r.taskId)} · ${esc(r.status)}</span>
+            <span class="badge ${r.gates?.allPassed ? "normal" : "isolated"}">${esc(r.gates?.summary || "")}</span>
+          </h3>
+          <p style="font-size:13px">${esc(r.wardenSummary)}</p>
+          ${r.changedFiles?.length ? `<div class="muted mono" style="margin-top:6px">改动文件 (${r.totalChangedFiles ?? r.changedFiles.length}): ${esc(r.changedFiles.join(", "))}</div>` : ""}
+          ${(r.fileEvidences || []).map((ev) => `
+            <div class="card" style="background:#162033;margin-top:10px">
+              <h3>
+                <span class="mono">📄 ${esc(ev.file)}</span>
+                ${ev.sessionTurnId ? `<button class="btn" onclick="jumpToSessionTurn('${esc(ev.sessionTurnId)}')">🔗 对应 Session 轮次: ${esc(ev.sessionTurnId)}</button>` : ""}
+              </h3>
+              <div class="ev-grid">
+                <div class="ev-box"><strong>① 为什么要改这个文件（原问题）</strong>${esc(ev.whyChanged)}</div>
+                <div class="ev-box"><strong>② 具体改了哪些逻辑细节</strong>${esc(ev.whatChanged)}</div>
+                <div class="ev-box"><strong>③ 为什么要这么改（设计依据）</strong>${esc(ev.whyThisApproach)}</div>
+                <div class="ev-box"><strong>④ 改完后的实际运行效果与证据</strong>${esc(ev.observedEffect)}</div>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      `).join("");
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "yopo-warden",
+  "displayName": "YOPO Warden — Seamless Codex Takeover & Isolated Supervisor",
+  "version": "1.1.0",
+  "description": "Unified YOPO plugin for Google Antigravity: seamlessly take over open/existing Codex (GPT) sessions (auto resume or lossless fork when Desktop holds a lock), supervise tasks to completion with hard PreToolUse source-read isolation and automatic turn-end wakeup, release locks cleanly for instant Codex handback, and scale across multi-account slots, /teamwork, /swarm, and the local Web Dashboard (127.0.0.1:18990).",
+  "author": "Es1lama / YOPO",
+  "license": "MIT",
+  "repository": "https://github.com/Es1lama/yopo-warden",
+  "logo": "assets/logo.svg",
+  "keywords": [
+    "yopo",
+    "codex",
+    "takeover",
+    "antigravity",
+    "subagent",
+    "swarm",
+    "isolation",
+    "warden",
+    "dashboard"
+  ],
+  "suggestedPrompts": [
+    "/yopo 扫描我本机最近的 Codex 会话，引导我一键接管正在聊的任务并督促 GPT 做完（不要替它看源码）",
+    "接管我刚才最新的 Codex 会话，督促它把未完成的任务和测试彻底跑通，结束后释放写锁交还 Codex",
+    "打开 YOPO Warden 本地总控台 http://127.0.0.1:18990 查看现有 Codex 会话接管状态与多账号槽位"
+  ]
+}

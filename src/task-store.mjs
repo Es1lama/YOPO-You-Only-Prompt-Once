@@ -35,10 +35,16 @@ export function createTask({
   wardenConvId = null,
   createdBy = "parent",
   gitBaseline = null,
+  adoptThreadId = null,
+  adoptThreadTitle = null,
+  takeoverMode = "auto",
 }) {
   if (!goal || !String(goal).trim()) throw new Error("goal is required");
   if (!cwd || !String(cwd).trim()) throw new Error("cwd is required");
   const safeCwd = assertSafeTaskCwd(cwd);
+  if (!["auto", "resume", "fork"].includes(takeoverMode)) {
+    throw new Error("takeoverMode must be auto, resume, or fork");
+  }
 
   const id = taskId || `task-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
   const filePath = getTaskPath(id);
@@ -99,6 +105,11 @@ export function createTask({
     gitBaseline: gitBaseline || null,
     wardenConvId,
     codexThreadId: null,
+    adoptedFromThreadId: adoptThreadId || null,
+    adoptedFromTitle: adoptThreadTitle || null,
+    takeoverMode: adoptThreadId ? takeoverMode : null,
+    effectiveTakeoverMode: null,
+    sessionReleased: false,
     archivedThreads: [],
     activeTurnId: null,
     activeTodoId: null,
@@ -147,6 +158,10 @@ export function listTasks() {
       progress: `${t.todos.filter((x) => x.status === "passed").length}/${t.todos.length}`,
       activeTodoId: t.activeTodoId,
       codexThreadId: t.codexThreadId,
+      adoptedFromThreadId: t.adoptedFromThreadId ?? null,
+      takeoverMode: t.takeoverMode ?? null,
+      effectiveTakeoverMode: t.effectiveTakeoverMode ?? null,
+      sessionReleased: t.sessionReleased ?? false,
       sessionResetCount: (t.archivedThreads || []).length,
       hasEvidenceReport: Boolean(t.lastEvidenceReport),
       updatedAt: t.updatedAt,
@@ -234,6 +249,11 @@ export function resetTaskCodexSession(taskId, { reason = "", pitfallsToAvoid = "
   });
 
   task.codexThreadId = null;
+  task.adoptedFromThreadId = null;
+  task.adoptedFromTitle = null;
+  task.takeoverMode = null;
+  task.effectiveTakeoverMode = null;
+  task.sessionReleased = false;
   task.activeTurnId = null;
   if (newProfile) {
     task.profile = String(newProfile).trim();
@@ -266,6 +286,13 @@ export function resetTaskCodexSession(taskId, { reason = "", pitfallsToAvoid = "
     resetCount: task.archivedThreads.length,
     activeTodo,
   };
+}
+
+export function markTaskSessionReleased(taskId) {
+  const task = loadTask(taskId);
+  task.sessionReleased = true;
+  task.activeTurnId = null;
+  return saveTask(task);
 }
 
 export function resolveClaimableTodo(taskId, requestedTodoId = null) {

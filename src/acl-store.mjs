@@ -30,6 +30,9 @@ export const READ_TOOLS = new Set([
 export const WARDEN_MCP_TOOLS = new Set([
   "warden_list_profiles",
   "warden_list_models",
+  "warden_list_sessions",
+  "warden_read_session_context",
+  "warden_release_session",
   "warden_task_status",
   "warden_codex_dispatch",
   "warden_codex_followup",
@@ -70,7 +73,9 @@ function getWardenSelfMetadataDirs() {
     path.join(home, ".gemini", "antigravity-cli", "mcp", "yopo-warden_yopo-warden"),
     path.join(home, ".gemini", "antigravity-cli", "mcp", "yopo-warden"),
     path.join(PLUGIN_ROOT, "skills", "yopo-warden"),
+    path.join(PLUGIN_ROOT, "skills", "yopo"),
     path.join(home, ".gemini", "config", "plugins", "yopo-warden", "skills", "yopo-warden"),
+    path.join(home, ".gemini", "config", "plugins", "yopo-warden", "skills", "yopo"),
   ];
 }
 

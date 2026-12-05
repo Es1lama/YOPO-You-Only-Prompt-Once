@@ -1,9 +1,9 @@
 {
   "name": "yopo-warden",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "private": true,
-  "description": "Hardened three-layer isolated Codex Warden plugin + local port Web Dashboard for Google Antigravity",
+  "description": "Unified YOPO plugin for Google Antigravity: seamless Codex session takeover, source-isolated supervision, and local Web Dashboard",
   "engines": {
     "node": ">=22.0.0"
   },
@@ -11,6 +11,7 @@
     "test": "node --test --test-force-exit tests/unit.test.mjs tests/hook-e2e.test.mjs tests/mcp-e2e.test.mjs",
     "acl": "node bin/yopo-acl.mjs",
     "task": "node bin/yopo-task.mjs",
+    "codex": "node bin/yopo-codex.mjs",
     "profiles": "node bin/yopo-profiles.mjs",
     "dashboard": "node bin/yopo-dashboard.mjs"
   }

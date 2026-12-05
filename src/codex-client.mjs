@@ -5,6 +5,11 @@ import path from "node:path";
 import { buildCodexSpawnConfig, getProfile } from "./profile-store.mjs";
 import { assertSafeTaskCwd, matchesAllowedPath, resolveSafePath } from "./paths.mjs";
 import { DirectApiProfileConnection } from "./direct-api-worker.mjs";
+import {
+  cleanSessionUserOrAgentText,
+  isThreadWriterLocked,
+  normalizeSessionUpdatedAt,
+} from "./codex-sessions.mjs";
 
 const RETRACTION_PATTERNS = [
   /全部撤回/,
@@ -130,6 +135,170 @@ function deriveWritableRoots(cwd, allowedDirs = []) {
     }
   }
   return [...roots];
+}
+
+function firstValue(...values) {
+  return values.find((value) => value !== undefined && value !== null && value !== "");
+}
+
+function extractThreadRecord(payload) {
+  return payload?.thread || payload?.session || payload || {};
+}
+
+function extractTurns(payload) {
+  const values = [payload?.turns, payload?.thread?.turns, payload?.data, payload?.items, payload?.turns?.data];
+  for (const value of values) {
+    if (Array.isArray(value)) return value;
+  }
+  return [];
+}
+
+function extractTurnMessages(turn) {
+  const messages = [];
+  const add = (role, value) => {
+    if (typeof value === "string" && value.trim()) messages.push({ role, text: value });
+    else if (Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item === "string") add(role, item);
+        else if (item && typeof item === "object") add(item.role || role, firstValue(item.text, item.content, item.message));
+      }
+    } else if (value && typeof value === "object") {
+      add(value.role || role, firstValue(value.text, value.content, value.message));
+    }
+  };
+  if (Array.isArray(turn?.messages)) {
+    for (const message of turn.messages) {
+      const role = message?.role === "user" ? "user" : message?.role === "assistant" ? "assistant" : null;
+      if (role) add(role, firstValue(message.text, message.content, message.message));
+    }
+  } else if (Array.isArray(turn?.items)) {
+    for (const item of turn.items) {
+      if (item?.type === "userMessage" || item?.type === "user" || (item?.type === "message" && item?.role === "user")) {
+        add("user", firstValue(item.text, item.content, item.message));
+      } else if (item?.type === "agentMessage" || item?.type === "assistant" || (item?.type === "message" && item?.role === "assistant")) {
+        add("assistant", firstValue(item.text, item.content, item.message));
+      }
+    }
+  }
+  if (!messages.some((message) => message.role === "user")) {
+    const userText = firstValue(turn?.input, turn?.prompt, turn?.userMessage, turn?.user);
+    if (userText) {
+      const previousLength = messages.length;
+      add("user", userText);
+      if (messages.length > previousLength) messages.unshift(messages.pop());
+    } else if (turn?.type === "userMessage" || turn?.type === "user") {
+      add("user", firstValue(turn.text, turn.content, turn.message));
+    }
+  }
+  if (!messages.some((message) => message.role === "assistant")) {
+    const assistantText = firstValue(turn?.output, turn?.response, turn?.assistantMessage, turn?.finalMessage, turn?.assistant);
+    if (assistantText) add("assistant", assistantText);
+    else if (turn?.type === "agentMessage" || turn?.type === "assistant") {
+      add("assistant", firstValue(turn.text, turn.content, turn.message));
+    }
+  }
+  return messages;
+}
+
+function extractTurnCommands(turn) {
+  const values = [turn?.commands, turn?.commandExecutions, turn?.items];
+  const commands = [];
+  for (const value of values) {
+    if (!Array.isArray(value)) continue;
+    for (const item of value) {
+      if (item?.type && item.type !== "commandExecution" && !item.command) continue;
+      const command = firstValue(item?.command, item?.cmd);
+      if (command) commands.push({ command: String(command), exitCode: item?.exitCode ?? item?.statusCode ?? null });
+    }
+  }
+  return commands;
+}
+
+function extractTurnFiles(turn) {
+  const values = [turn?.touchedFiles, turn?.files, turn?.fileChanges, turn?.items];
+  const files = [];
+  for (const value of values) {
+    if (!Array.isArray(value)) continue;
+    for (const item of value) {
+      if (typeof item === "string") files.push(item);
+      else if (item?.path) files.push(String(item.path));
+      else if (item?.type === "fileChange" && Array.isArray(item.changes)) {
+        files.push(...item.changes.map((change) => change?.path).filter(Boolean).map(String));
+      }
+    }
+  }
+  return files;
+}
+
+function buildThreadContext({ threadId, payload, turnsPayload, maxTurns, maxChars }) {
+  const thread = extractThreadRecord(payload);
+  let turns = extractTurns(turnsPayload || payload);
+  const paginated = Boolean(turnsPayload && (turnsPayload.sortDirection === "desc" || turnsPayload.itemsView));
+  if (paginated) turns = [...turns].reverse();
+  const turnLimit = Math.max(0, Number(maxTurns) || 0);
+  const turnLimited = turns.length > turnLimit;
+  turns = turnLimit === 0 ? [] : turns.slice(-turnLimit);
+
+  const rawMessages = turns.flatMap(extractTurnMessages);
+  const rawCommands = turns.flatMap(extractTurnCommands);
+  const rawFiles = [...new Set(turns.flatMap(extractTurnFiles))];
+  let remaining = Number.isFinite(Number(maxChars)) ? Math.max(0, Number(maxChars)) : 0;
+  let charTruncated = false;
+  const consumeBudget = (rawText) => {
+    const cleaned = cleanSessionUserOrAgentText(rawText, { maxChars: Number.MAX_SAFE_INTEGER });
+    if (cleaned.length <= remaining) {
+      remaining -= cleaned.length;
+      return cleaned;
+    }
+    let end = remaining;
+    if (end > 0 && /[\uD800-\uDBFF]/.test(cleaned[end - 1])) end -= 1;
+    const text = cleaned.slice(0, end).trimEnd();
+    remaining -= text.length;
+    charTruncated = true;
+    return text;
+  };
+  const structuredTurns = [];
+  for (const turn of turns) {
+    const turnMsgs = [];
+    for (const message of extractTurnMessages(turn)) {
+      const text = consumeBudget(message.text);
+      if (text) {
+        turnMsgs.push({ role: message.role === "user" ? "user" : "assistant", text });
+      }
+      if (remaining === 0 && text.length < cleanSessionUserOrAgentText(message.text, { maxChars: Number.MAX_SAFE_INTEGER }).length) break;
+    }
+    structuredTurns.push({
+      id: turn?.id ?? turn?.turnId ?? null,
+      status: turn?.status ?? null,
+      messages: turnMsgs,
+    });
+    if (remaining === 0 && charTruncated) break;
+  }
+  const messages = structuredTurns.flatMap((t) => t.messages);
+  const recentCommands = [];
+  for (const command of rawCommands) {
+    const text = consumeBudget(command.command);
+    if (text) recentCommands.push({ command: text, exitCode: command.exitCode });
+    if (remaining === 0 && text.length < cleanSessionUserOrAgentText(command.command, { maxChars: Number.MAX_SAFE_INTEGER }).length) break;
+  }
+  const recentTouchedFiles = [];
+  for (const file of rawFiles) {
+    const text = consumeBudget(file);
+    if (text) recentTouchedFiles.push(text);
+    if (remaining === 0 && text.length < cleanSessionUserOrAgentText(file, { maxChars: Number.MAX_SAFE_INTEGER }).length) break;
+  }
+  return {
+    threadId,
+    title: cleanSessionUserOrAgentText(firstValue(thread.title, thread.name, payload?.title) || "", { maxChars: 120 }) || null,
+    cwd: firstValue(thread.cwd, thread.workingDirectory, payload?.cwd) || null,
+    updatedAt: normalizeSessionUpdatedAt(firstValue(thread.updatedAt, thread.updated_at, payload?.updatedAt)),
+    forkedFromId: firstValue(thread.forkedFromId, thread.forked_from_id, thread.forkedFromThreadId) || null,
+    truncated: turnLimited || charTruncated,
+    turns: structuredTurns,
+    messages,
+    recentCommands,
+    recentTouchedFiles,
+  };
 }
 
 export class CodexProfileConnection {
@@ -624,6 +793,148 @@ export class CodexProfileConnection {
       defaultEffort: m.defaultReasoningEffort || null,
       efforts: (m.supportedReasoningEfforts || []).map((e) => e.reasoningEffort),
     }));
+  }
+
+  async listThreads({ limit = 25, includeArchived = false, cwd = null, query = null } = {}) {
+    await this.ensureConnected();
+    const requestedLimit = Math.max(0, Number(limit) || 0);
+    const pageLimit = Math.min(100, Math.max(requestedLimit, 30));
+    const responses = [];
+    for (const archived of includeArchived ? [false, true] : [false]) {
+      responses.push(await this.request("thread/list", {
+        cursor: null,
+        archived,
+        limit: pageLimit,
+        sortKey: "updated_at",
+        useStateDbOnly: true,
+      }));
+    }
+    const rows = responses.flatMap((response) => response?.data || response?.threads || response?.items || []);
+    const seen = new Set();
+    const normalized = [];
+    for (const row of rows) {
+      if (!row || row.ephemeral === true) continue;
+      const id = row.id || row.threadId;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const updatedAt = normalizeSessionUpdatedAt(firstValue(row.updatedAt, row.updated_at, row.lastUpdatedAt, row.createdAt));
+      const title = cleanSessionUserOrAgentText(firstValue(row.title, row.name, row.threadName) || "", { maxChars: 120 });
+      const preview = firstValue(row.preview, row.lastMessage, row.summary, row.snippet) || "";
+      const rowCwd = firstValue(row.cwd, row.workingDirectory, row.path) || null;
+      const writerLocked = isThreadWriterLocked(this.profile?.codexHome, id);
+      normalized.push({
+        id,
+        title,
+        cwd: rowCwd,
+        source: row.source || this.profileName,
+        updatedAt,
+        archived: Boolean(row.archived),
+        forkedFromId: firstValue(row.forkedFromId, row.forked_from_id, row.forkedFromThreadId) || null,
+        writerLocked,
+        recommendedTakeoverMode: writerLocked ? "fork" : "resume",
+        preview: cleanSessionUserOrAgentText(preview),
+      });
+    }
+    const cwdKey = cwd ? resolveSafePath(cwd) : null;
+    const needle = query === null || query === undefined ? null : String(query).toLowerCase();
+    return normalized
+      .filter((row) => includeArchived || !row.archived)
+      .filter((row) => !cwdKey || (row.cwd && resolveSafePath(row.cwd) === cwdKey))
+      .filter((row) => !needle || [row.id, row.title, row.cwd, row.preview].some((value) => String(value || "").toLowerCase().includes(needle)))
+      .sort((a, b) => (Date.parse(b.updatedAt || "") || 0) - (Date.parse(a.updatedAt || "") || 0))
+      .slice(0, requestedLimit);
+  }
+
+  async readThreadContext({ threadId, maxTurns = 8, maxChars = 12000 } = {}) {
+    if (!threadId) throw new Error("threadId is required");
+    await this.ensureConnected();
+    const summary = await this.request("thread/read", { threadId, includeTurns: false });
+    let full = summary;
+    let turnsPayload = null;
+    const thread = extractThreadRecord(summary);
+    const historyMode = summary?.historyMode || thread?.historyMode;
+    if (historyMode === "paginated") {
+      try {
+        turnsPayload = await this.request("thread/turns/list", {
+          threadId,
+          limit: maxTurns,
+          sortDirection: "desc",
+          itemsView: "full",
+        });
+      } catch {
+        full = await this.request("thread/read", { threadId, includeTurns: true });
+      }
+    } else {
+      full = await this.request("thread/read", { threadId, includeTurns: true });
+    }
+    if (turnsPayload) {
+      turnsPayload = { ...turnsPayload, sortDirection: "desc" };
+    }
+    return buildThreadContext({ threadId, payload: full, turnsPayload, maxTurns, maxChars });
+  }
+
+  async forkThread({
+    threadId,
+    cwd,
+    model,
+    sandbox = "workspace-write",
+    allowedDirs = [],
+    developerInstructions = null,
+    approvalPolicy = "never",
+    newTitle = null,
+  }) {
+    const resolvedCwd = assertSafeTaskCwd(cwd);
+    await this.ensureConnected();
+    const params = { threadId, cwd: resolvedCwd, sandbox, approvalPolicy };
+    const effectiveModel = model || this.profile?.model || null;
+    if (effectiveModel) params.model = effectiveModel;
+    if (developerInstructions) params.developerInstructions = developerInstructions;
+    if (newTitle) params.newTitle = newTitle;
+    const res = await this.request("thread/fork", params);
+    const forkedId = res?.thread?.id || res?.threadId;
+    if (!forkedId) throw new Error(`thread/fork did not return thread id: ${JSON.stringify(res)}`);
+    if (newTitle) {
+      await this.request("thread/name/set", { threadId: forkedId, name: newTitle }).catch(() => ({}));
+    }
+    this.threadMeta.set(forkedId, {
+      cwd: resolvedCwd,
+      allowedDirs,
+      sandbox,
+      developerInstructions,
+      forkedFromThreadId: threadId,
+    });
+    return { threadId: forkedId, forkedFromThreadId: threadId, raw: res };
+  }
+
+  async unsubscribeThread({ threadId, bestEffort = false }) {
+    try {
+      if (this.initialized) {
+        await this.request("thread/unsubscribe", { threadId });
+      }
+    } catch (err) {
+      if (!bestEffort) throw err;
+    } finally {
+      this.threadMeta.delete(threadId);
+      this.activeTurnByThread.delete(threadId);
+    }
+
+    // Real Codex 0.173+ keeps OS flock (`thread-writer-locks/<id>.lock`) open on the
+    // app-server process until exit. When no other active threads/turns remain on this
+    // connection, close the idle child process so the OS lock is immediately released
+    // for seamless handback to Codex Desktop / CLI (`ensureConnected()` auto-reconnects).
+    const hasRunningTurns = [...this.turns.values()].some((t) => t.status === "running");
+    if (this.proc && this.threadMeta.size === 0 && !hasRunningTurns) {
+      const proc = this.proc;
+      const exited = new Promise((resolve) => {
+        if (proc.exitCode !== null || proc.killed) return resolve();
+        proc.once("exit", resolve);
+        setTimeout(resolve, 500);
+      });
+      this.close();
+      await exited;
+    }
+
+    return { threadId, released: true };
   }
 
   async startThread({

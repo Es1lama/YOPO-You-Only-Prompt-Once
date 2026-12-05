@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { Readable } from "node:stream";
+import { execFileSync, spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "yopo-unit-v10-"));
+const mockCodexPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "mock-codex-app-server.mjs");
 process.env.YOPO_WARDEN_STATE_DIR = path.join(tmpRoot, "state");
 
 const {
@@ -22,6 +24,10 @@ const {
 } = await import("../src/acl-store.mjs");
 const {
   createTask,
+  listTasks,
+  loadTask,
+  saveTask,
+  markTaskSessionReleased,
   claimTodoItem,
   attachGateReport,
   recordTodoVerdict,
@@ -39,7 +45,21 @@ const {
 const {
   detectFailureModes,
   sanitizeCodexProseForWarden,
+  CodexProfileConnection,
 } = await import("../src/codex-client.mjs");
+const {
+  cleanSessionUserOrAgentText,
+  forkCodexSession,
+  isActiveWriterConflictError,
+  isThreadWriterLocked,
+  listCodexSessions,
+  normalizeSessionUpdatedAt,
+  readCodexSessionContext,
+  resolveSessionAdoption,
+  resolveSessionTarget,
+  unsubscribeCodexSession,
+} = await import("../src/codex-sessions.mjs");
+const { DirectApiProfileConnection } = await import("../src/direct-api-worker.mjs");
 const {
   addLocalHomeProfile,
   addApiProfile,
@@ -420,85 +440,514 @@ test("Failure-mode precision, Codex prose redaction, and protected cwd guard inc
   assert.ok(assertSafeTaskCwd(okTmp));
 });
 
-test("Local Port Web Dashboard HTTP security: DNS rebinding Host guard & CSRF token enforcement", async () => {
-  const dash = createDashboardServer({ port: 0 });
-  await new Promise((resolve) => dash.server.listen(0, "127.0.0.1", resolve));
-  const port = dash.server.address().port;
+test("Codex session helpers sanitize text, resolve selectors, and detect a real flock holder", async () => {
+  const root = path.join(tmpRoot, "session-helper-locks");
+  const lockDir = path.join(root, "thread-writer-locks");
+  const threadId = "thread-lock-test";
+  const lockPath = path.join(lockDir, `${threadId}.lock`);
+
+  assert.equal(isThreadWriterLocked(null, threadId), false);
+  assert.equal(isThreadWriterLocked(root, threadId), false);
+  assert.equal(fs.existsSync(lockDir), false, "a probe for an absent lock must not create its directory");
+
+  fs.mkdirSync(lockDir, { recursive: true });
+  fs.writeFileSync(lockPath, "existing lock file\n");
+  const originalStat = fs.statSync(lockPath);
+  const blocker = spawn("python3", [
+    "-c",
+    "import fcntl, os, sys, time; fd=os.open(sys.argv[1], os.O_RDWR); fcntl.flock(fd, fcntl.LOCK_EX); print('ready', flush=True); time.sleep(30)",
+    lockPath,
+  ], { stdio: ["ignore", "pipe", "inherit"] });
 
   try {
-    // 1. Evil Host header blocked over raw HTTP (DNS rebinding guard)
-    const badHostStatus = await new Promise((resolve, reject) => {
-      const req = http.request(
-        { hostname: "127.0.0.1", port, path: "/api/overview", method: "GET", headers: { Host: "evil.example.com" } },
-        (res) => {
-          res.resume();
-          res.on("end", () => resolve(res.statusCode));
-        }
-      );
-      req.on("error", reject);
-      req.end();
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error("timed out waiting for lock holder")), 5000);
+      blocker.stdout.once("data", () => {
+        clearTimeout(timeout);
+        resolve();
+      });
+      blocker.once("error", (error) => {
+        clearTimeout(timeout);
+        reject(error);
+      });
+      blocker.once("exit", (code) => {
+        clearTimeout(timeout);
+        reject(new Error(`lock holder exited before acquiring the lock (${code})`));
+      });
     });
-    assert.equal(badHostStatus, 403);
+    assert.equal(isThreadWriterLocked(root, threadId), true);
+    assert.equal(fs.readFileSync(lockPath, "utf8"), "existing lock file\n");
+    assert.equal(fs.statSync(lockPath).ino, originalStat.ino, "the lock probe must preserve the existing file");
+  } finally {
+    blocker.kill();
+    await new Promise((resolve) => blocker.once("exit", resolve));
+  }
 
-    // 2. Valid GET /api/overview works
-    const okGet = await fetch(`http://127.0.0.1:${port}/api/overview`);
-    assert.equal(okGet.status, 200);
-    const overview = await okGet.json();
-    assert.equal(overview.ok, true);
+  assert.equal(isThreadWriterLocked(root, threadId), false, "the probe releases its lock after contention ends");
+  assert.equal(isActiveWriterConflictError(new Error("thread already has an active writer")), true);
+  assert.equal(isActiveWriterConflictError("EWOULDBLOCK"), true);
+  assert.equal(isActiveWriterConflictError("unrelated failure"), false);
+  assert.equal(normalizeSessionUpdatedAt(1_700_000_000), "2023-11-14T22:13:20.000Z");
 
-    // 3. Mutating POST without CSRF token blocked
-    const noCsrf = await fetch(`http://127.0.0.1:${port}/api/agents/configure`, {
+  const blocks = [
+    "INSTRUCTIONS", "user_instructions", "environment_context", "system-reminder", "system_instructions",
+    "hook_context", "hook_prompt", "hook_instructions", "user_shell_command", "tool_output", "tool_result",
+    "oai-mem-citation",
+  ].map((tag) => `<${tag}>private ${tag}</${tag}>`).join(" ");
+  const cleaned = cleanSessionUserOrAgentText([
+    "Yo-po review guidance: private setup\n\nUseful response",
+    blocks,
+    "# Files mentioned by the user:\n- /tmp/private.txt\n\n## My request for Codex:\nPlease inspect it.",
+    "```js\n" + Array.from({ length: 26 }, (_, i) => `line ${i + 1}`).join("\n") + "\n```",
+    "sk-1234567890abcdef1234567890abcdef AIza1234567890abcdef ghp_1234567890abcdef eyJhbGciOiJIUzI1NiJ9.abc.def",
+    "Authorization: Bearer secret\nCookie: session=secret\ncontact user@example.com\n/Users/alice/project",
+  ].join("\n"));
+  for (const tag of ["INSTRUCTIONS", "user_instructions", "environment_context", "system-reminder", "system_instructions", "hook_context", "hook_prompt", "hook_instructions", "user_shell_command", "tool_output", "tool_result", "oai-mem-citation"]) {
+    assert.doesNotMatch(cleaned, new RegExp(tag, "i"));
+  }
+  assert.match(cleaned, /Please inspect it\./);
+  assert.match(cleaned, /Useful response/);
+  assert.match(cleaned, /CODE_BLOCK_REDACTED: 26 lines/);
+  assert.match(cleaned, /\[REDACTED_KEY\]/);
+  assert.match(cleaned, /\[REDACTED_TOKEN\]/);
+  assert.match(cleaned, /Authorization: \[REDACTED\]/);
+  assert.match(cleaned, /Cookie: \[REDACTED\]/);
+  assert.match(cleaned, /\[email\]/);
+  assert.match(cleaned, /\/Users\/\[user\]\/project/);
+  assert.equal(cleanSessionUserOrAgentText("😀abc", { maxChars: 1 }), "");
+  assert.equal(cleanSessionUserOrAgentText("abcdef", { maxChars: 3 }), "abc");
+
+  const sessions = [
+    { id: "abcdef01", title: "Old local", cwd: "/tmp/local", updatedAt: "2024-01-01T00:00:00Z" },
+    { id: "abcdef02", title: "Newest elsewhere", cwd: "/tmp/elsewhere", updatedAt: "2025-01-01T00:00:00Z" },
+    { id: "uvwxyz01", title: "Archived local", cwd: "/tmp/local", archived: true, updatedAt: "2026-01-01T00:00:00Z" },
+  ];
+  assert.equal(resolveSessionTarget(sessions, "latest", { cwd: "/tmp/local" }).selected.id, "abcdef01");
+  assert.equal(resolveSessionTarget(sessions, "latest").selected.id, "abcdef02");
+  assert.equal(resolveSessionTarget(sessions, "abcdef01").matchKind, "id");
+  assert.equal(resolveSessionTarget(sessions, "uvwxyz").matchKind, "id-prefix");
+  assert.equal(resolveSessionTarget(sessions, "abcdef0").selected, null);
+  assert.equal(resolveSessionTarget(sessions, "ARCHIVED LOCAL").matchKind, "text");
+  assert.equal(resolveSessionTarget([{ id: "archived-only", archived: true }], "latest").selected, null);
+});
+
+test("Direct API thread APIs stay in memory and enforce one shared context character budget", async () => {
+  const cwd = path.join(tmpRoot, "direct-api-session-repo");
+  fs.mkdirSync(cwd, { recursive: true });
+  addDirectApiProfile("direct-sessions-test", {
+    baseUrl: "http://127.0.0.1:1/v1",
+    apiKey: "test-only-key",
+    model: "test-model",
+  });
+  const connection = new DirectApiProfileConnection("direct-sessions-test");
+  const { threadId } = await connection.startThread({ cwd });
+  const thread = connection.threads.get(threadId);
+  thread.updatedAt = "2024-01-01T00:00:00Z";
+  thread.messages.push(
+    { role: "user", content: "first request" },
+    { role: "assistant", content: "last answer" },
+  );
+  const turnId = "dapi_turn_test";
+  connection.turns.set(`${threadId}:${turnId}`, {
+    threadId,
+    turnId,
+    startedAt: Date.now(),
+    userText: "hi",
+    finalMessage: "ok",
+    commands: [{ command: "npm test", exitCode: 0 }],
+    fileChanges: [{ path: "src/example.mjs" }],
+  });
+
+  const listed = await connection.listThreads({ cwd, query: "first request" });
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].id, threadId);
+  assert.equal(listed[0].writerLocked, false);
+  assert.equal(listed[0].recommendedTakeoverMode, "resume");
+
+  const context = await connection.readThreadContext({ threadId, maxChars: 20 });
+  const budgetUsed = context.messages.reduce((sum, item) => sum + item.text.length, 0)
+    + context.recentCommands.reduce((sum, item) => sum + item.command.length, 0)
+    + context.recentTouchedFiles.reduce((sum, item) => sum + item.length, 0);
+  assert.ok(budgetUsed <= 20);
+  assert.equal(context.truncated, true);
+  assert.equal(context.messages.map((item) => item.text).join(""), "hiok");
+  assert.equal(context.recentCommands[0].command, "npm test");
+  assert.equal(context.recentTouchedFiles.join(""), "src/exam");
+  const emptyContext = await connection.readThreadContext({ threadId, maxTurns: 0, maxChars: 20 });
+  assert.deepEqual(emptyContext.messages, []);
+  assert.equal(emptyContext.truncated, true);
+
+  await assert.rejects(connection.forkThread({ threadId, cwd }), /do not support forkThread/);
+  assert.deepEqual(await connection.unsubscribeThread({ threadId }), { threadId, released: true });
+  assert.equal(connection.threads.has(threadId), false);
+  assert.equal(connection.turns.has(`${threadId}:${turnId}`), false);
+});
+
+test("Codex thread APIs list, read paginated history, fork, fall back, and await unsubscribe against the mock server", async () => {
+  const tmp = path.join(tmpRoot, "codex-thread-api");
+  const repo = path.join(tmp, "repo");
+  fs.mkdirSync(repo, { recursive: true });
+  const envKeys = ["YOPO_CODEX_BIN", "YOPO_CODEX_APP_SERVER_ARGS"];
+  const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  process.env.YOPO_CODEX_BIN = process.execPath;
+  process.env.YOPO_CODEX_APP_SERVER_ARGS = JSON.stringify([mockCodexPath]);
+
+  let connection;
+  try {
+    const profile = addLocalHomeProfile("thread-mock-unit", path.join(tmp, "codex-home"));
+    connection = new CodexProfileConnection(profile.name);
+
+    const { threadId } = await connection.startThread({ cwd: repo, allowedDirs: ["mod_finance/**"] });
+    const firstTurn = await connection.startTurn({ threadId, text: "First mock request" });
+    const firstResult = await connection.waitForTurn({ threadId, turnId: firstTurn.turnId, timeoutSec: 10, stallTimeoutSec: 5 });
+    assert.equal(firstResult.status, "completed");
+
+    const secondTurn = await connection.startTurn({ threadId, text: "Second mock request" });
+    await connection.steerTurn({ threadId, turnId: secondTurn.turnId, text: "Finish the mocked response" });
+    const secondResult = await connection.waitForTurn({ threadId, turnId: secondTurn.turnId, timeoutSec: 10, stallTimeoutSec: 5 });
+    assert.equal(secondResult.status, "completed");
+
+    const listed = await connection.listThreads({ cwd: repo, query: "Mock thread", limit: 5 });
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].id, threadId);
+    assert.equal(listed[0].source, "mock");
+    assert.equal(listed[0].writerLocked, false);
+    assert.equal(listed[0].recommendedTakeoverMode, "resume");
+
+    const context = await connection.readThreadContext({ threadId, maxTurns: 2, maxChars: 5000 });
+    assert.deepEqual(context.messages.map((item) => item.role), ["user", "assistant", "user", "assistant"]);
+    assert.equal(context.messages[0].text, "First mock request");
+    assert.ok(context.recentCommands.some((item) => item.command.includes("node -e")));
+    assert.ok(context.recentTouchedFiles.some((file) => file.endsWith("mod_finance/calc.mjs")));
+
+    const forked = await connection.forkThread({
+      threadId,
+      cwd: repo,
+      model: "mock-sol",
+      allowedDirs: ["mod_finance/**"],
+      developerInstructions: "Mock developer instructions",
+      approvalPolicy: "never",
+      newTitle: "Forked mock thread",
+    });
+    assert.equal(forked.forkedFromThreadId, threadId);
+    assert.equal(connection.threadMeta.get(forked.threadId).forkedFromThreadId, threadId);
+    const namedFork = await connection.listThreads({ query: "Forked mock thread" });
+    assert.equal(namedFork[0].title, "Forked mock thread");
+
+    const fallbackContext = await connection.readThreadContext({ threadId: forked.threadId, maxTurns: 2, maxChars: 5000 });
+    assert.equal(fallbackContext.messages[0].text, "First mock request");
+    assert.equal(fallbackContext.forkedFromId, threadId);
+
+    let unsubscribeResolved = false;
+    const unsubscribe = connection.unsubscribeThread({ threadId: forked.threadId }).then((result) => {
+      unsubscribeResolved = true;
+      return result;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(unsubscribeResolved, false);
+    const released = await unsubscribe;
+    assert.deepEqual(released, { threadId: forked.threadId, released: true });
+    assert.equal(connection.threadMeta.has(forked.threadId), false);
+    assert.equal(connection.activeTurnByThread.has(forked.threadId), false);
+    assert.ok((await connection.listThreads()).every((thread) => thread.id !== forked.threadId));
+  } finally {
+    connection?.close();
+    for (const key of envKeys) {
+      if (previousEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = previousEnv[key];
+    }
+  }
+});
+
+test("Local Port Web Dashboard HTTP security: DNS rebinding Host guard & CSRF token enforcement", async () => {
+  const port = 43210;
+  const dash = createDashboardServer({ port });
+  const request = async (method, url, { headers = {}, body } = {}) => new Promise((resolve) => {
+    const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
+    req.method = method;
+    req.url = url;
+    req.headers = { host: `127.0.0.1:${port}`, ...headers };
+    const res = {
+      writeHead(statusCode, responseHeaders) {
+        this.statusCode = statusCode;
+        this.headers = responseHeaders;
+        return this;
+      },
+      end(payload = "") {
+        resolve({
+          status: this.statusCode,
+          headers: this.headers,
+          text: String(payload),
+          json: () => JSON.parse(String(payload)),
+        });
+      },
+    };
+    dash.server.emit("request", req, res);
+  });
+
+  // Exercise the real request handler without opening a TCP listener.
+  const badHost = await request("GET", "/api/overview", { headers: { host: "evil.example.com" } });
+  assert.equal(badHost.status, 403);
+
+  const okGet = await request("GET", "/api/overview");
+  assert.equal(okGet.status, 200);
+  assert.equal(okGet.json().ok, true);
+
+  const noCsrf = await request("POST", "/api/agents/configure", {
+    body: { conversationId: "dash-agent-1", mode: "ISOLATED" },
+  });
+  assert.equal(noCsrf.status, 403);
+
+  const okPost = await request("POST", "/api/agents/configure", {
+    headers: { "x-yopo-csrf": dash.csrfToken },
+    body: {
+      conversationId: "dash-agent-1",
+      mode: "ISOLATED",
+      assignedProfile: "account-1",
+      label: "Dashboard Warden",
+    },
+  });
+  assert.equal(okPost.status, 200);
+  assert.equal(okPost.json().ok, true);
+  assert.equal(okPost.json().entry.mode, "ISOLATED");
+  assert.equal(okPost.json().entry.assignedProfile, "account-1");
+
+  const roCreate = await request("POST", "/api/agents/configure", {
+    headers: { "x-yopo-csrf": dash.csrfToken },
+    body: { conversationId: "dash-ro-agent", mode: "READ_ONLY", allowedPaths: ["pkg/mod_a/**"] },
+  });
+  assert.equal(roCreate.status, 200);
+
+  const roUpdateProf = await request("POST", "/api/agents/configure", {
+    headers: { "x-yopo-csrf": dash.csrfToken },
+    body: { conversationId: "dash-ro-agent", mode: "READ_ONLY", assignedProfile: "account-1" },
+  });
+  assert.equal(roUpdateProf.status, 200);
+  assert.deepEqual(roUpdateProf.json().entry.allowedPaths, ["pkg/mod_a/**"]);
+  assert.equal(roUpdateProf.json().entry.assignedProfile, "account-1");
+});
+
+test("Task store persists takeover provenance, release state, ACL allowlist, and high-level session wrappers", async () => {
+  const cwd = path.join(tmpRoot, "takeover-project");
+  fs.mkdirSync(cwd, { recursive: true });
+  const normal = createTask({ taskId: "ordinary-session", goal: "Normal task", cwd });
+  assert.equal(normal.adoptedFromThreadId, null);
+  assert.equal(normal.adoptedFromTitle, null);
+  assert.equal(normal.takeoverMode, null);
+  assert.equal(normal.effectiveTakeoverMode, null);
+  assert.equal(normal.sessionReleased, false);
+
+  const task = createTask({
+    taskId: "adopted-session",
+    goal: "Continue existing work",
+    cwd,
+    adoptThreadId: "source-id",
+    adoptThreadTitle: "Original session",
+  });
+  assert.equal(loadTask(task.id).adoptedFromTitle, "Original session");
+  assert.equal(task.takeoverMode, "auto");
+  saveTask({
+    ...task,
+    codexThreadId: "fork-id",
+    effectiveTakeoverMode: "forked_from_open_session",
+    activeTurnId: "turn-id",
+  });
+  const released = markTaskSessionReleased(task.id);
+  assert.equal(released.sessionReleased, true);
+  assert.equal(released.activeTurnId, null);
+  assert.equal(released.codexThreadId, "fork-id");
+  const listed = listTasks().find((item) => item.id === task.id);
+  assert.equal(listed.adoptedFromThreadId, "source-id");
+  assert.equal(listed.takeoverMode, "auto");
+  assert.equal(listed.effectiveTakeoverMode, "forked_from_open_session");
+  assert.equal(listed.sessionReleased, true);
+
+  const reset = resetTaskCodexSession(task.id);
+  assert.equal(reset.archivedThreadId, "fork-id");
+  const persisted = loadTask(task.id);
+  assert.equal(persisted.codexThreadId, null);
+  assert.equal(persisted.adoptedFromThreadId, null);
+  assert.equal(persisted.effectiveTakeoverMode, null);
+  assert.equal(persisted.sessionReleased, false);
+  assert.throws(() => createTask({ goal: "Invalid mode", cwd, takeoverMode: "unknown" }), /takeoverMode/);
+
+  // Verify isolated warden ACL allows new session MCP tools and unified skills/yopo/SKILL.md
+  const wardenReg = registerWarden("warden-session-acl-check", { parentConvId: "p-1" });
+  for (const toolName of ["warden_list_sessions", "warden_read_session_context", "warden_release_session"]) {
+    assert.equal(
+      evaluateWardenToolAccess(
+        wardenReg,
+        "call_mcp_tool",
+        { ServerName: "yopo-warden", ToolName: toolName, Arguments: {} },
+        [cwd],
+        cwd
+      ).decision,
+      "allow"
+    );
+  }
+  assert.equal(
+    evaluateWardenToolAccess(
+      wardenReg,
+      "read_file",
+      { Path: path.join(PLUGIN_ROOT, "skills", "yopo", "SKILL.md") },
+      [cwd],
+      cwd
+    ).decision,
+    "allow"
+  );
+
+  // High-level session wrappers prefer connection methods and enforce strict redaction
+  const calls = [];
+  const conn = {
+    async listThreads(args) {
+      calls.push(["list", args]);
+      return [{ id: "source", name: "Session", cwd }];
+    },
+    async readThreadContext(args) {
+      calls.push(["read", args]);
+      return {
+        title: "Session",
+        messages: [
+          { role: "user", text: "Question" },
+          { role: "system", text: "HIDDEN_SYSTEM" },
+          { role: "assistant", text: "Answer sk-redact-this-key" },
+        ],
+        recentCommands: [{ command: "HIDDEN_COMMAND" }],
+      };
+    },
+    async forkThread(args) {
+      calls.push(["fork", args]);
+      return { threadId: "fork" };
+    },
+    async unsubscribeThread(args) {
+      calls.push(["unsubscribe", args]);
+    },
+    request() {
+      assert.fail("Used compatibility RPC in place of a connection method");
+    },
+  };
+  const options = { threadId: "source", cwd, sandbox: "read-only", allowedDirs: [], newTitle: "[YOPO 接管] Session" };
+  const sessions = await listCodexSessions(conn, { limit: 3, cwd, query: "Session", includeArchived: true });
+  assert.equal(sessions[0].threadId, "source");
+  const context = await readCodexSessionContext(conn, { threadId: "source", maxTurns: 1, maxChars: 100 });
+  assert.deepEqual(context.messages, [
+    { role: "user", text: "Question" },
+    { role: "assistant", text: "Answer [REDACTED_KEY]" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(context), /HIDDEN_/);
+  assert.equal((await forkCodexSession(conn, options)).threadId, "fork");
+  await unsubscribeCodexSession(conn, "fork");
+  const adopted = await resolveSessionAdoption(conn, "latest");
+  assert.equal(adopted.adoptThreadId, "source");
+});
+
+test("Dashboard session discovery, context preview, takeover creation and release endpoints", async () => {
+  const workspacePath = path.join(tmpRoot, "dashboard-takeover-workspace");
+  fs.mkdirSync(workspacePath, { recursive: true });
+  const cwd = fs.realpathSync(workspacePath);
+  let closedPools = 0;
+  const contextCalls = [];
+  const longCode = `before\n\`\`\`js\n${Array.from({ length: 26 }, (_, i) => `line${i}`).join("\n")}\n\`\`\`\nafter`;
+  const createPool = () => ({
+    get: () => ({
+      ensureConnected: async () => {},
+      readThreadContext: async (threadOrOptions) => {
+        if (typeof threadOrOptions === "string") throw new Error("threadId is missing; pass an options object");
+        contextCalls.push({ ...threadOrOptions });
+        return {
+          threadId: threadOrOptions.threadId,
+          maxTurns: threadOrOptions.maxTurns,
+          title: "Read title",
+          cwd,
+          recentMessages: [{ role: "user", text: longCode }, { role: "assistant", text: "Reply" }],
+        };
+      },
+      request: async (method, params) =>
+        method === "thread/list"
+          ? {
+              data: {
+                threads: [
+                  { id: "thread-idle", title: "Idle title", cwd, updated_at: "today", status: "idle" },
+                  { id: "thread-busy", title: "Busy title", cwd, status: "active" },
+                  { id: "object-active", title: "Object active", cwd, status: { type: "active" } },
+                  { id: "object-idle", title: "Object idle", cwd, status: { type: "notLoaded" } },
+                ],
+              },
+            }
+          : method === "thread/read"
+          ? {
+              data: {
+                thread: {
+                  id: params.threadId,
+                  title: "Read title",
+                  cwd,
+                  turns: [{ items: [{ role: "user", text: longCode }, { role: "assistant", text: "Reply" }] }],
+                },
+              },
+            }
+          : { ok: true },
+    }),
+    closeAll: () => {
+      closedPools++;
+    },
+  });
+  const dash = createDashboardServer({ port: 0, createPool });
+  await new Promise((resolve) => dash.server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${dash.server.address().port}`;
+  const post = (route, body) =>
+    fetch(`${base}${route}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Yopo-Csrf": dash.csrfToken },
+      body: JSON.stringify(body),
+    });
+  try {
+    const sessionsRes = await fetch(`${base}/api/codex/sessions?query=Idle%20title`);
+    assert.equal(sessionsRes.status, 200);
+    const sessions = (await sessionsRes.json()).sessions;
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].recommendedMode, "resume");
+    const allSessions = (await (await fetch(`${base}/api/codex/sessions`)).json()).sessions;
+    assert.equal(allSessions.find((session) => session.id === "object-active").recommendedMode, "fork");
+    assert.equal(allSessions.find((session) => session.id === "object-idle").recommendedMode, "resume");
+    const missing = await fetch(`${base}/api/codex/sessions/context`);
+    assert.equal(missing.status, 400);
+    const contextRes = await fetch(`${base}/api/codex/sessions/context?threadId=thread-idle`);
+    const context = (await contextRes.json()).context;
+    assert.equal(context.cwd, cwd);
+    assert.match(context.messages[0].text, /code block >25 lines omitted|CODE_BLOCK_REDACTED/);
+    assert.deepEqual(contextCalls[0], { threadId: "thread-idle", maxTurns: 6 });
+    const denied = await fetch(`${base}/api/tasks/create`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ conversationId: "dash-agent-1", mode: "ISOLATED" }),
+      body: JSON.stringify({ goal: "no csrf", cwd }),
     });
-    assert.equal(noCsrf.status, 403);
-
-    // 4. Mutating POST with valid CSRF token succeeds!
-    const okPost = await fetch(`http://127.0.0.1:${port}/api/agents/configure`, {
+    assert.equal(denied.status, 403);
+    const invalid = await post("/api/tasks/create", { goal: "bad mode", cwd, takeoverMode: "invalid" });
+    assert.equal(invalid.status, 400);
+    const createdRes = await post("/api/tasks/create", {
+      goal: "take over",
+      cwd: " ",
+      adoptThreadId: "thread-idle",
+      takeoverMode: "auto",
+    });
+    assert.equal(createdRes.status, 200);
+    const task = (await createdRes.json()).task;
+    assert.equal(task.cwd, cwd);
+    assert.equal(task.adoptedFromThreadId, "thread-idle");
+    assert.equal(task.takeoverMode, "auto");
+    assert.equal(task.sessionReleased, false);
+    const noCsrfRelease = await fetch(`${base}/api/tasks/release`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Yopo-Csrf": dash.csrfToken,
-      },
-      body: JSON.stringify({
-        conversationId: "dash-agent-1",
-        mode: "ISOLATED",
-        assignedProfile: "account-1",
-        label: "Dashboard Warden",
-      }),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ taskId: task.id }),
     });
-    assert.equal(okPost.status, 200);
-    const postJson = await okPost.json();
-    assert.equal(postJson.ok, true);
-    assert.equal(postJson.entry.mode, "ISOLATED");
-    assert.equal(postJson.entry.assignedProfile, "account-1");
-
-    // 5. Updating assignedProfile on a READ_ONLY agent preserves existing allowedPaths (V1-4)
-    const roCreate = await fetch(`http://127.0.0.1:${port}/api/agents/configure`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Yopo-Csrf": dash.csrfToken },
-      body: JSON.stringify({
-        conversationId: "dash-ro-agent",
-        mode: "READ_ONLY",
-        allowedPaths: ["pkg/mod_a/**"],
-      }),
-    });
-    assert.equal(roCreate.status, 200);
-
-    const roUpdateProf = await fetch(`http://127.0.0.1:${port}/api/agents/configure`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Yopo-Csrf": dash.csrfToken },
-      body: JSON.stringify({
-        conversationId: "dash-ro-agent",
-        mode: "READ_ONLY",
-        assignedProfile: "account-1",
-      }),
-    });
-    assert.equal(roUpdateProf.status, 200);
-    const roJson = await roUpdateProf.json();
-    assert.deepEqual(roJson.entry.allowedPaths, ["pkg/mod_a/**"]);
-    assert.equal(roJson.entry.assignedProfile, "account-1");
+    assert.equal(noCsrfRelease.status, 403);
+    const missingTask = await post("/api/tasks/release", { taskId: "missing-task" });
+    assert.equal(missingTask.status, 404);
+    const released = await post("/api/tasks/release", { taskId: task.id });
+    assert.equal(released.status, 200);
+    assert.equal((await released.json()).task.sessionReleased, true);
+    assert.ok(closedPools >= 4);
   } finally {
     dash.close();
   }

@@ -30,6 +30,7 @@ import {
   addHumanNoteToTask,
   resetTaskCodexSession,
   grantParentWaiver,
+  saveTask,
 } from "../task-store.mjs";
 import { captureGitBaseline, runDeterministicGates } from "../gate-runner.mjs";
 import { readSessionTurnLogs, appendSessionTurnLog } from "../session-log.mjs";
@@ -107,7 +108,17 @@ function verifyLoopbackHostAndCsrf(req, port, csrfToken, isMutating) {
   return { ok: true };
 }
 
-export function createDashboardServer({ port = DEFAULT_DASHBOARD_PORT } = {}) {
+async function readThreadContext(conn, threadId, maxTurns) {
+  if (typeof conn.readThreadContext !== "function") return null;
+  try {
+    return await conn.readThreadContext(threadId, { maxTurns });
+  } catch (err) {
+    if (!/threadId.*(missing|required)|(?:missing|required).*threadId/i.test(String(err?.message || err))) throw err;
+    return conn.readThreadContext({ threadId, maxTurns });
+  }
+}
+
+export function createDashboardServer({ port = DEFAULT_DASHBOARD_PORT, createPool = () => new CodexConnectionPool() } = {}) {
   const csrfToken = crypto.randomBytes(24).toString("hex");
 
   const server = http.createServer(async (req, res) => {
@@ -167,6 +178,78 @@ export function createDashboardServer({ port = DEFAULT_DASHBOARD_PORT } = {}) {
           tasks,
           auditTail,
         });
+      }
+
+      if (method === "GET" && pathname === "/api/codex/sessions") {
+        const profile = urlObj.searchParams.get("profile") || "default";
+        const query = (urlObj.searchParams.get("query") || "").toLowerCase();
+        const cwd = urlObj.searchParams.get("cwd") || "";
+        const limit = Math.max(1, Math.min(200, Number.parseInt(urlObj.searchParams.get("limit"), 10) || 30));
+        const includeArchived = /^(1|true|yes)$/i.test(urlObj.searchParams.get("includeArchived") || "");
+        const pool = createPool();
+        try {
+          const conn = pool.get(profile);
+          let threads;
+          if (typeof conn.listThreads === "function") {
+            threads = await conn.listThreads({ query: urlObj.searchParams.get("query") || "", cwd, limit, includeArchived });
+          } else {
+            await conn.ensureConnected();
+            const requestThreads = async (archived) => {
+              const result = await conn.request("thread/list", { cursor: null, archived, limit, sortKey: "updated_at", useStateDbOnly: true });
+              return result?.data?.threads || result?.threads || result?.data || [];
+            };
+            threads = await requestThreads(false);
+            if (includeArchived) {
+              const archivedThreads = await requestThreads(true);
+              threads = [...(Array.isArray(threads) ? threads : []), ...(Array.isArray(archivedThreads) ? archivedThreads : [])];
+            }
+            if (!Array.isArray(threads)) threads = [];
+            threads = threads.filter((t) => includeArchived || !t.archived)
+              .filter((t) => !cwd || String(t.cwd || "").includes(cwd))
+              .filter((t) => !query || [t.title, t.preview, t.cwd, t.id, t.threadId].some((v) => String(v || "").toLowerCase().includes(query)))
+              .slice(0, limit);
+          }
+          const list = Array.isArray(threads) ? threads : threads?.threads || [];
+          const sessions = list.map((t) => {
+            const threadId = t.threadId || t.id;
+            const status = typeof t.status === "object" ? String(t.status?.type || "").toLowerCase() : String(t.status || "").toLowerCase();
+            const loadedOrLocked = [t.writerLocked, t.hasWriterLock, t.desktopOpen, t.isLoaded, t.loaded, t.isBusy, t.hasActiveTurn].some(Boolean);
+            const statusRecommendsFork = ["loaded", "active", "busy", "running"].includes(status);
+            const suggestedMode = t.recommendedTakeoverMode || t.recommendedMode;
+            const busy = suggestedMode === "fork" || loadedOrLocked || statusRecommendsFork;
+            const recommendedMode = busy ? "fork" : "resume";
+            return { threadId, id: threadId, title: t.title || t.preview || "（无标题）", cwd: t.cwd || "", updatedAt: t.updatedAt || t.updated_at || null, archived: Boolean(t.archived), isBusy: busy, writerLocked: busy, recommendedMode };
+          });
+          return sendJson(res, 200, { ok: true, sessions });
+        } finally { pool.closeAll?.(); }
+      }
+
+      if (method === "GET" && pathname === "/api/codex/sessions/context") {
+        const threadId = urlObj.searchParams.get("threadId");
+        if (!threadId) return sendJson(res, 400, { ok: false, error: "threadId is required" });
+        const pool = createPool();
+        try {
+          const conn = pool.get(urlObj.searchParams.get("profile") || "default");
+          const maxTurns = Math.max(1, Math.min(50, Number.parseInt(urlObj.searchParams.get("maxTurns"), 10) || 6));
+          let context;
+          if (typeof conn.readThreadContext === "function") context = await readThreadContext(conn, threadId, maxTurns);
+          else {
+            await conn.ensureConnected();
+            const result = await conn.request("thread/read", { threadId, includeTurns: true });
+            const thread = result?.data?.thread || result?.thread || result?.data || result;
+            const turns = thread.turns || thread.thread?.turns || [];
+            const messages = turns.flatMap((turn) => (turn.items || turn.content || []).flatMap((item) => {
+              const kind = String(item.role || item.type || "").toLowerCase();
+              const role = /user/.test(kind) ? "user" : /assistant|agent/.test(kind) ? "assistant" : null;
+              if (!role) return [];
+              const content = item.text || item.message || (Array.isArray(item.content) ? item.content.map((part) => part.text || "").join("\n") : item.content) || "";
+              return [{ role, text: content }];
+            }));
+            context = { threadId, title: thread.title || "", cwd: thread.cwd || "", updatedAt: thread.updatedAt || thread.updated_at || null, messages: messages.slice(-maxTurns) };
+          }
+          const messages = (context.messages || context.recentMessages || context.turns || []).slice(-maxTurns).map((m) => ({ role: m.role || m.type, text: String(m.text || m.content || "").replace(/```[^\n]*\n([\s\S]*?)```/g, (block, code) => code.split("\n").length > 25 ? "[... code block >25 lines omitted ...]" : block) }));
+          return sendJson(res, 200, { ok: true, context: { threadId, title: context.title || "", cwd: context.cwd || "", updatedAt: context.updatedAt || null, messages } });
+        } finally { pool.closeAll?.(); }
       }
 
       if (method === "GET" && pathname.startsWith("/api/tasks/")) {
@@ -308,7 +391,24 @@ export function createDashboardServer({ port = DEFAULT_DASHBOARD_PORT } = {}) {
       // Task controls from Dashboard (create task, inject human note, fresh session reset, run gates, waive)
       if (method === "POST" && pathname === "/api/tasks/create") {
         const body = await readBody(req);
-        const safeCwd = assertSafeTaskCwd(body.cwd);
+        if (body.takeoverMode && !["auto", "resume", "fork"].includes(body.takeoverMode)) return sendJson(res, 400, { ok: false, error: "Invalid takeoverMode" });
+        let cwd = String(body.cwd || "").trim();
+        let resolvedTitle = null;
+        if (!cwd && body.adoptThreadId) {
+          const pool = createPool();
+          try {
+            const conn = pool.get(body.profile || "default");
+            if (typeof conn.readThreadContext === "function") {
+              const ctx = await readThreadContext(conn, body.adoptThreadId, 1); cwd = ctx.cwd || ""; resolvedTitle = ctx.title || null;
+            } else {
+              await conn.ensureConnected();
+              const result = await conn.request("thread/read", { threadId: body.adoptThreadId, includeTurns: false });
+              const thread = result?.data?.thread || result?.thread || result?.data || result; cwd = thread.cwd || ""; resolvedTitle = thread.title || null;
+            }
+          } finally { pool.closeAll?.(); }
+        }
+        if (!cwd) return sendJson(res, 400, { ok: false, error: "cwd is required" });
+        const safeCwd = assertSafeTaskCwd(cwd);
         const gitBaseline = await captureGitBaseline(safeCwd);
         const task = createTask({
           taskId: body.taskId || undefined,
@@ -322,7 +422,29 @@ export function createDashboardServer({ port = DEFAULT_DASHBOARD_PORT } = {}) {
           todos: body.todos || [],
           createdBy: "dashboard",
           gitBaseline,
+          adoptThreadId: body.adoptThreadId || null,
+          adoptThreadTitle: body.adoptThreadTitle || resolvedTitle || null,
+          takeoverMode: body.takeoverMode || "auto",
         });
+        task.adoptedFromThreadId ??= body.adoptThreadId || null;
+        task.adoptedThreadTitle ??= body.adoptThreadTitle || resolvedTitle || task.adoptedFromThreadTitle || null;
+        task.adoptedFromThreadTitle ??= body.adoptThreadTitle || resolvedTitle || task.adoptedThreadTitle || null;
+        task.takeoverMode ??= body.takeoverMode || "auto";
+        task.sessionReleased ??= false;
+        saveTask(task);
+        return sendJson(res, 200, { ok: true, task });
+      }
+
+      if (method === "POST" && pathname === "/api/tasks/release") {
+        const body = await readBody(req);
+        if (!body.taskId) return sendJson(res, 400, { ok: false, error: "taskId is required" });
+        let task;
+        try { task = loadTask(body.taskId); } catch { return sendJson(res, 404, { ok: false, error: "Task not found" }); }
+        if (task.codexThreadId) {
+          const pool = createPool();
+          try { const conn = pool.get(task.profile || "default"); if (typeof conn.releaseThread === "function") await conn.releaseThread(task.codexThreadId); else { await conn.ensureConnected(); await conn.request("thread/unsubscribe", { threadId: task.codexThreadId }); } } catch {} finally { pool.closeAll?.(); }
+        }
+        task.sessionReleased = true; task.activeTurnId = null; saveTask(task);
         return sendJson(res, 200, { ok: true, task });
       }
 

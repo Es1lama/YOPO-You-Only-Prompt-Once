@@ -19,6 +19,7 @@ import {
   claimTodoItem,
   consumeHumanNotes,
   resetTaskCodexSession,
+  markTaskSessionReleased,
   attachGateReport,
   recordTodoVerdict,
   appendTurnRecord,
@@ -31,6 +32,14 @@ import {
   sanitizeCodexProseForWarden,
 } from "./codex-client.mjs";
 import {
+  forkCodexSession,
+  isActiveWriterConflictError,
+  listCodexSessions,
+  readCodexSessionContext,
+  resolveSessionAdoption,
+  unsubscribeCodexSession,
+} from "./codex-sessions.mjs";
+import {
   appendSessionTurnLog,
   readSessionTurnLogs,
   auditClaimAgainstSessionLog,
@@ -41,6 +50,13 @@ import { assertSafeTaskCwd, revertUncommittedInScope } from "./paths.mjs";
 const execFileAsync = promisify(execFile);
 const pool = new CodexConnectionPool();
 const turnPreFiles = new Map();
+const sessionOperations = new Map();
+const SESSION_MUTATIONS = new Set([
+  "warden_codex_dispatch",
+  "warden_codex_fresh_reset",
+  "warden_release_session",
+  "warden_emit_report",
+]);
 
 const TOOLS = [
   {
@@ -61,16 +77,57 @@ const TOOLS = [
     },
   },
   {
+    name: "warden_list_sessions",
+    description: "List Codex sessions available to the selected profile.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        profile: { type: "string" },
+        cwd: { type: "string" },
+        query: { type: "string" },
+        limit: { type: "integer", minimum: 1 },
+        includeArchived: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "warden_read_session_context",
+    description: "Read a bounded, sanitized excerpt of a Codex session by thread or task ID.",
+    inputSchema: {
+      type: "object",
+      anyOf: [{ required: ["threadId"] }, { required: ["taskId"] }],
+      properties: {
+        threadId: { type: "string" },
+        taskId: { type: "string" },
+        profile: { type: "string" },
+        maxTurns: { type: "integer", minimum: 1 },
+        maxChars: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+  {
+    name: "warden_release_session",
+    description: "Unsubscribe from a task's Codex thread and clear its active turn.",
+    inputSchema: {
+      type: "object",
+      required: ["taskId"],
+      properties: { taskId: { type: "string" } },
+    },
+  },
+  {
     name: "warden_task_create",
     description:
       "Parent-only task creation (blocked for isolated codex-warden subagents; custom shell gateCommands require `bin/yopo-task.mjs create` or Web Dashboard).",
     inputSchema: {
       type: "object",
-      required: ["goal", "cwd"],
+      required: ["goal"],
+      anyOf: [{ required: ["cwd"] }, { required: ["adoptThreadId"] }],
       properties: {
         taskId: { type: "string" },
         goal: { type: "string" },
         cwd: { type: "string" },
+        adoptThreadId: { type: "string", description: "Session ID, unambiguous prefix, latest, or title keyword." },
+        takeoverMode: { type: "string", enum: ["auto", "resume", "fork"] },
         profile: { type: "string" },
         model: { type: "string" },
         effort: { type: "string" },
@@ -119,6 +176,7 @@ const TOOLS = [
         taskId: { type: "string" },
         question: { type: "string", description: "Direct question or clarification request for Codex." },
         timeoutSec: { type: "number" },
+        freshThread: { type: "boolean", description: "Start a brand-new zero-history Codex session." },
       },
     },
   },
@@ -234,6 +292,7 @@ const TOOLS = [
       properties: {
         taskId: { type: "string" },
         summary: { type: "string", description: "Concise factual summary of what was accomplished and verified." },
+        keepSessionLocked: { type: "boolean", description: "Keep the Codex session subscribed after reporting." },
         fileEvidences: {
           type: "array",
           description: "Optional per-file notes if needed.",
@@ -271,7 +330,126 @@ function resolveEffectiveProfileForTask(task) {
   return task.profile;
 }
 
+export async function resolveTaskSessionAdoption({ profile, cwd, adoptThreadId }) {
+  const resolvedProfile = getProfile(profile);
+  const adoption = await resolveSessionAdoption(pool.get(resolvedProfile.name), adoptThreadId, cwd);
+  return { ...adoption, profile: resolvedProfile.name };
+}
+
+function sessionOptions(task, model) {
+  return {
+    cwd: task.cwd,
+    model: model || task.model || undefined,
+    sandbox: task.sandbox || "workspace-write",
+    allowedDirs: task.allowedDirs,
+    developerInstructions: buildCodexDeveloperInstructions(task),
+  };
+}
+
+async function openTaskThread(task, conn, profile, { freshThread, model, todoId } = {}) {
+  const options = sessionOptions(task, model);
+  const profileChanged = Boolean(task.codexThreadId && profile !== task.profile);
+  const modelChanged = Boolean(task.codexThreadId && model && model !== task.model);
+  const adopt = !task.codexThreadId && task.adoptedFromThreadId && !freshThread;
+  let autoForked = false;
+
+  if (adopt) {
+    const source = { ...options, threadId: task.adoptedFromThreadId };
+    let opened;
+    if (task.takeoverMode !== "fork") {
+      try {
+        opened = await conn.resumeThread(source);
+      } catch (err) {
+        if (task.takeoverMode === "resume" || !isActiveWriterConflictError(err)) throw err;
+        autoForked = true;
+      }
+    }
+    if (task.takeoverMode === "fork" || autoForked) {
+      opened = await forkCodexSession(conn, {
+        ...source,
+        newTitle: "[YOPO 接管] " + (task.adoptedFromTitle || task.id),
+      });
+      task.effectiveTakeoverMode = "forked_from_open_session";
+    } else {
+      task.effectiveTakeoverMode = "resumed_in_place";
+    }
+    if (!opened?.threadId) throw new Error("Codex takeover did not return a thread ID");
+    task.codexThreadId = opened.threadId;
+  } else if (!task.codexThreadId || freshThread || profileChanged || modelChanged) {
+    const started = await conn.startThread(options);
+    if (profileChanged || modelChanged) {
+      task.archivedThreads ??= [];
+      task.archivedThreads.push({
+        threadId: task.codexThreadId,
+        profile: task.profile,
+        archivedAt: new Date().toISOString(),
+        reason: profileChanged
+          ? `Profile switched from '${task.profile}' to '${profile}'`
+          : `Model switched from '${task.model}' to '${model}'`,
+      });
+    }
+    task.codexThreadId = started.threadId;
+    task.effectiveTakeoverMode = null;
+  } else {
+    if (task.sessionReleased || !conn.threadMeta?.has(task.codexThreadId)) {
+      const resumed = await conn.resumeThread({ ...options, threadId: task.codexThreadId });
+      if (resumed?.threadId && resumed.threadId !== task.codexThreadId) {
+        task.codexThreadId = resumed.threadId;
+        saveTask(task);
+      }
+    }
+    return;
+  }
+
+  task.profile = profile;
+  if (model) task.model = model;
+  saveTask(task);
+  if (autoForked) {
+    appendSessionTurnLog(task.id, {
+      type: "adopted_session_forked",
+      todoId,
+      profile,
+      threadId: task.codexThreadId,
+      reason: `Active writer on adopted thread ${task.adoptedFromThreadId}`,
+    });
+  }
+}
+
+async function releaseTaskSession(task, { bestEffort = false } = {}) {
+  let confirmed = true;
+  try {
+    if (task.codexThreadId) {
+      const conn = pool.get(task.profile);
+      // Direct API workers have no app-server subscription or persistent writer lock.
+      if (conn.profile?.kind !== "direct_api") await unsubscribeCodexSession(conn, task.codexThreadId);
+    }
+  } catch (err) {
+    if (!bestEffort) throw err;
+    confirmed = false;
+  }
+  markTaskSessionReleased(task.id);
+  if (task.activeTurnId) turnPreFiles.delete(`${task.id}:${task.activeTurnId}`);
+  return confirmed;
+}
+
+async function withSessionOperation(taskId, run) {
+  // Order session changes issued concurrently on the same MCP connection.
+  const previous = sessionOperations.get(taskId);
+  const operation = (previous || Promise.resolve()).catch(() => {}).then(run);
+  sessionOperations.set(taskId, operation);
+  try {
+    return await operation;
+  } finally {
+    if (sessionOperations.get(taskId) === operation) sessionOperations.delete(taskId);
+  }
+}
+
 export async function handleToolCall(name, args = {}) {
+  if (!SESSION_MUTATIONS.has(name) || !args.taskId) return runToolCall(name, args);
+  return withSessionOperation(args.taskId, () => runToolCall(name, args));
+}
+
+async function runToolCall(name, args) {
   switch (name) {
     case "warden_list_profiles": {
       return { profiles: listProfiles() };
@@ -284,16 +462,44 @@ export async function handleToolCall(name, args = {}) {
       return { profile: profile.name, kind: profile.kind, models };
     }
 
+    case "warden_list_sessions": {
+      const profile = getProfile(args.profile);
+      return { profile: profile.name, sessions: await listCodexSessions(pool.get(profile.name), args) };
+    }
+
+    case "warden_read_session_context": {
+      const task = !args.threadId && args.taskId ? loadTask(args.taskId) : null;
+      const threadId = args.threadId || task?.codexThreadId || task?.adoptedFromThreadId;
+      if (!threadId) throw new Error("Supply a threadId or a taskId with a Codex session");
+      const profile = getProfile(args.profile || task?.profile);
+      const context = await readCodexSessionContext(pool.get(profile.name), { ...args, threadId });
+      return { profile: profile.name, ...context };
+    }
+
+    case "warden_release_session": {
+      const task = loadTask(args.taskId);
+      await releaseTaskSession(task);
+      const releasedThreadId = task.codexThreadId || null;
+      return {
+        ok: true,
+        taskId: task.id,
+        releasedThreadId,
+        message: releasedThreadId ? "Codex session released." : "Task had no active Codex session.",
+      };
+    }
+
     case "warden_task_create": {
       if (Array.isArray(args.gateCommands) && args.gateCommands.length > 0) {
         throw new Error(
           "SECURITY_POLICY: custom shell `gateCommands` cannot be supplied via MCP `warden_task_create`. Use `bin/yopo-task.mjs create` or Web Dashboard."
         );
       }
-      const safeCwd = assertSafeTaskCwd(args.cwd);
+      const adoption = args.adoptThreadId === undefined ? {} : await resolveTaskSessionAdoption(args);
+      const safeCwd = assertSafeTaskCwd(adoption.cwd || args.cwd);
       const gitBaseline = await captureGitBaseline(safeCwd);
       const task = createTask({
         ...args,
+        ...adoption,
         cwd: safeCwd,
         gateCommands: [],
         createdBy: "mcp",
@@ -307,6 +513,9 @@ export async function handleToolCall(name, args = {}) {
         taskId: task.id,
         profile: task.profile,
         cwd: task.cwd,
+        adoptedFromThreadId: task.adoptedFromThreadId,
+        adoptedFromTitle: task.adoptedFromTitle,
+        takeoverMode: task.takeoverMode,
         allowedDirs: task.allowedDirs,
         todos: task.todos.map((t) => ({ id: t.id, title: t.title, status: t.status })),
       };
@@ -327,6 +536,11 @@ export async function handleToolCall(name, args = {}) {
         allowedDirs: task.allowedDirs,
         gateCommands: task.gateCommands,
         codexThreadId: task.codexThreadId,
+        adoptedFromThreadId: task.adoptedFromThreadId ?? null,
+        adoptedFromTitle: task.adoptedFromTitle ?? null,
+        takeoverMode: task.takeoverMode ?? null,
+        effectiveTakeoverMode: task.effectiveTakeoverMode ?? null,
+        sessionReleased: task.sessionReleased ?? false,
         archivedThreadsCount: (task.archivedThreads || []).length,
         activeTurnId: task.activeTurnId,
         activeTodoId: task.activeTodoId,
@@ -343,46 +557,7 @@ export async function handleToolCall(name, args = {}) {
       const task = preview.task;
       const effectiveProfile = resolveEffectiveProfileForTask(task);
       const conn = pool.get(effectiveProfile);
-      const devInst = buildCodexDeveloperInstructions(task);
-      const profileChanged = Boolean(task.codexThreadId && effectiveProfile !== task.profile);
-      const modelChanged = Boolean(task.codexThreadId && args.model && args.model !== task.model);
-
-      if (!task.codexThreadId || args.freshThread || profileChanged || modelChanged) {
-        if ((profileChanged || modelChanged) && task.codexThreadId) {
-          if (!Array.isArray(task.archivedThreads)) task.archivedThreads = [];
-          task.archivedThreads.push({
-            threadId: task.codexThreadId,
-            profile: task.profile,
-            archivedAt: new Date().toISOString(),
-            reason: profileChanged
-              ? `Profile switched from '${task.profile}' to '${effectiveProfile}'`
-              : `Model switched from '${task.model}' to '${args.model}'`,
-          });
-        }
-        const started = await conn.startThread({
-          cwd: task.cwd,
-          model: args.model || task.model || undefined,
-          sandbox: task.sandbox || "workspace-write",
-          allowedDirs: task.allowedDirs,
-          developerInstructions: devInst,
-        });
-        task.codexThreadId = started.threadId;
-        task.profile = effectiveProfile;
-        if (args.model) task.model = args.model;
-        saveTask(task);
-      } else if (!conn.threadMeta.has(task.codexThreadId)) {
-        const resumed = await conn.resumeThread({
-          threadId: task.codexThreadId,
-          cwd: task.cwd,
-          sandbox: task.sandbox || "workspace-write",
-          allowedDirs: task.allowedDirs,
-          developerInstructions: devInst,
-        });
-        if (resumed?.threadId && resumed.threadId !== task.codexThreadId) {
-          task.codexThreadId = resumed.threadId;
-          saveTask(task);
-        }
-      }
+      await openTaskThread(task, conn, effectiveProfile, { ...args, todoId: preview.todo.id });
 
       const preChanges = await inspectGitChanges(task.cwd, task.gitBaseline);
       const humanNotes = consumeHumanNotes(task.id);
@@ -412,6 +587,7 @@ export async function handleToolCall(name, args = {}) {
       claimed.task.codexThreadId = task.codexThreadId;
       claimed.task.profile = effectiveProfile;
       claimed.task.activeTurnId = turn.turnId;
+      claimed.task.sessionReleased = false;
       saveTask(claimed.task);
 
       if (turn.turnId) {
@@ -433,31 +609,28 @@ export async function handleToolCall(name, args = {}) {
     }
 
     case "warden_codex_followup": {
-      const task = loadTask(args.taskId);
-      if (!task.codexThreadId) {
-        throw new Error(`Task '${task.id}' has no active Codex session to follow up on. Call warden_codex_dispatch first.`);
-      }
-      const conn = pool.get(task.profile);
-      if (!conn.threadMeta.has(task.codexThreadId)) {
-        await conn.resumeThread({
+      const { task, conn, started } = await withSessionOperation(args.taskId, async () => {
+        const task = loadTask(args.taskId);
+        if (!task.codexThreadId && !task.adoptedFromThreadId && !args.freshThread) {
+          throw new Error(`Task '${task.id}' has no active Codex session to follow up on. Call warden_codex_dispatch first.`);
+        }
+        const profile = task.codexThreadId ? task.profile : resolveEffectiveProfileForTask(task);
+        const conn = pool.get(profile);
+        await openTaskThread(task, conn, profile, { freshThread: args.freshThread, todoId: task.activeTodoId });
+        const started = await conn.startTurn({
           threadId: task.codexThreadId,
+          text: args.question,
           cwd: task.cwd,
+          model: task.model || undefined,
+          effort: task.effort || undefined,
           sandbox: task.sandbox || "workspace-write",
           allowedDirs: task.allowedDirs,
-          developerInstructions: buildCodexDeveloperInstructions(task),
         });
-      }
-      const started = await conn.startTurn({
-        threadId: task.codexThreadId,
-        text: args.question,
-        cwd: task.cwd,
-        model: task.model || undefined,
-        effort: task.effort || undefined,
-        sandbox: task.sandbox || "workspace-write",
-        allowedDirs: task.allowedDirs,
+        const current = loadTask(task.id);
+        current.activeTurnId = started.turnId;
+        current.sessionReleased = false;
+        return { task: saveTask(current), conn, started };
       });
-      task.activeTurnId = started.turnId;
-      saveTask(task);
 
       const turn = await conn.waitForTurn({
         threadId: task.codexThreadId,
@@ -774,7 +947,20 @@ export async function handleToolCall(name, args = {}) {
     }
 
     case "warden_emit_report": {
-      return buildSanitizedReport(args.taskId, args);
+      const report = buildSanitizedReport(args.taskId, args);
+      const task = loadTask(args.taskId);
+      const sessionReleased = args.keepSessionLocked !== true;
+      const confirmed = !sessionReleased || await releaseTaskSession(task, { bestEffort: true });
+      return {
+        ...report,
+        handback: {
+          threadId: task.codexThreadId ?? null,
+          adoptedFromThreadId: task.adoptedFromThreadId ?? null,
+          effectiveTakeoverMode: task.effectiveTakeoverMode ?? null,
+          sessionReleased,
+        },
+        ...(confirmed ? {} : { sessionReleaseWarning: "The app server did not confirm unsubscribe." }),
+      };
     }
 
     default:

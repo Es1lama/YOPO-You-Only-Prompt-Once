@@ -12,6 +12,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const mcpServerPath = path.join(rootDir, "src/mcp-server.mjs");
 const taskCliPath = path.join(rootDir, "bin/yopo-task.mjs");
+const codexCliPath = path.join(rootDir, "bin/yopo-codex.mjs");
 const profilesCliPath = path.join(rootDir, "bin/yopo-profiles.mjs");
 const mockCodexPath = path.join(rootDir, "tests/mock-codex-app-server.mjs");
 
@@ -59,11 +60,284 @@ class McpClient {
     };
   }
 
+  async requireTool(name, args) {
+    const result = await this.callTool(name, args);
+    assert.equal(result.isError, false, result.text);
+    return result.data;
+  }
+
   close() {
     this.rl.close();
     this.proc.kill();
   }
 }
+
+function takeoverFixture(t, { failUnsubscribe = false } = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "yopo-takeover-"));
+  const primary = path.join(fs.realpathSync(tmp), "primary");
+  const secondary = path.join(fs.realpathSync(tmp), "secondary");
+  fs.mkdirSync(primary);
+  fs.mkdirSync(secondary);
+  const sessions = {
+    unlocked: { id: "11111111-2222-7000-8000-000000000001", cwd: primary, name: "Checksum investigation", updatedAt: 10 },
+    locked: { id: "22222222-2222-7000-8000-000000000002", cwd: secondary, name: "Open refactor", updatedAt: 20, locked: true },
+    archived: { id: "33333333-2222-7000-8000-000000000003", cwd: primary, name: "Archived checklist", updatedAt: 30, archived: true },
+    corrupt: { id: "44444444-2222-7000-8000-000000000004", cwd: primary, name: "Broken session", updatedAt: 5, resumeError: "Session storage unavailable" },
+    protected: { id: "55555555-2222-7000-8000-000000000005", cwd: path.join(tmp, "state"), name: "Protected session", updatedAt: 1 },
+  };
+  const log = path.join(tmp, "requests.jsonl");
+  const env = {
+    ...process.env,
+    YOPO_WARDEN_STATE_DIR: path.join(tmp, "state"),
+    YOPO_CODEX_BIN: process.execPath,
+    YOPO_CODEX_APP_SERVER_ARGS: JSON.stringify([mockCodexPath]),
+    YOPO_MOCK_SESSIONS: JSON.stringify(Object.values(sessions)),
+    YOPO_MOCK_REQUEST_LOG: log,
+    YOPO_MOCK_UNSUBSCRIBE_ERROR: failUnsubscribe ? sessions.unlocked.id : "",
+  };
+  const client = new McpClient(env);
+  t.after(() => {
+    client.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  return {
+    client, env, sessions, primary, secondary,
+    requests: () => fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)),
+  };
+}
+
+test("MCP discovers sessions, resolves takeover selectors, and redacts session context", async (t) => {
+  const { client, sessions, primary, secondary } = takeoverFixture(t);
+  const listedTools = await client.request("tools/list");
+  for (const name of ["warden_list_sessions", "warden_read_session_context", "warden_release_session"]) {
+    assert.ok(listedTools.result.tools.some((tool) => tool.name === name));
+  }
+  const list = await client.requireTool("warden_list_sessions", { profile: "default", limit: 2 });
+  assert.equal(list.profile, "default");
+  assert.deepEqual(list.sessions.map((session) => session.threadId), [sessions.locked.id, sessions.unlocked.id]);
+  const filtered = await client.requireTool("warden_list_sessions", { cwd: primary, query: "check", includeArchived: true, limit: 2 });
+  assert.deepEqual(filtered.sessions.map((session) => session.threadId), [sessions.archived.id, sessions.unlocked.id]);
+
+  for (const [taskId, adoptThreadId, cwd, source] of [
+    ["from-latest", "latest", undefined, sessions.locked],
+    ["from-keyword", "CHECKSUM", undefined, sessions.unlocked],
+    ["from-uuid", sessions.unlocked.id, undefined, sessions.unlocked],
+    ["from-prefix", "11111111", undefined, sessions.unlocked],
+    ["from-local-latest", "latest", primary, sessions.unlocked],
+    ["from-archived", sessions.archived.id, undefined, sessions.archived],
+  ]) {
+    const task = await client.requireTool("warden_task_create", { taskId, goal: "Continue the original task", adoptThreadId, cwd });
+    assert.equal(task.adoptedFromThreadId, source.id);
+    assert.equal(task.adoptedFromTitle, source.name);
+    assert.equal(task.cwd, source.cwd);
+    assert.equal(task.takeoverMode, "auto");
+  }
+  const override = await client.requireTool("warden_task_create", {
+    taskId: "cwd-override", goal: "Use the supplied directory", adoptThreadId: sessions.unlocked.id, cwd: secondary,
+  });
+  assert.equal(override.cwd, secondary);
+  const protectedCwd = await client.callTool("warden_task_create", { goal: "Reject protected path", adoptThreadId: sessions.protected.id });
+  assert.equal(protectedCwd.isError, true);
+  assert.match(protectedCwd.text, /SECURITY_POLICY/);
+  const unmatched = await client.callTool("warden_task_create", { goal: "Missing session", adoptThreadId: "unknown session" });
+  assert.equal(unmatched.isError, true);
+  assert.match(unmatched.text, /No Codex session matches/);
+
+  const byThread = await client.requireTool("warden_read_session_context", {
+    threadId: sessions.unlocked.id, profile: "default", maxTurns: 1, maxChars: 200,
+  });
+  const byTask = await client.requireTool("warden_read_session_context", { taskId: "from-keyword", maxTurns: 1, maxChars: 200 });
+  assert.deepEqual(byTask, byThread);
+  assert.equal(byThread.threadId, sessions.unlocked.id);
+  assert.equal(byThread.title, sessions.unlocked.name);
+  assert.deepEqual(byThread.turns.map((turn) => turn.id), ["newer-turn"]);
+  assert.deepEqual(byThread.messages.map((message) => message.role), ["user", "assistant"]);
+  const contextJson = JSON.stringify(byThread);
+  assert.match(contextJson, /Checksum OK/);
+  assert.match(contextJson, /\[REDACTED\]/);
+  assert.doesNotMatch(contextJson, /HIDDEN_|fixture-secret|sk-redact-this-key|private-session|Older answer|\\u0007/);
+  const bounded = await client.requireTool("warden_read_session_context", { threadId: sessions.unlocked.id, maxChars: 8 });
+  assert.equal(bounded.messages.map((message) => message.text).join("").length, 8);
+});
+
+test("MCP takeover supports resume, auto-fork, explicit fork, fresh start, and handback", async (t) => {
+  const { client, sessions, requests } = takeoverFixture(t);
+  const call = (name, args) => client.requireTool(`warden_${name}`, args);
+  const create = (taskId, session, takeoverMode) => call("task_create", {
+    taskId, goal: "Continue existing work", adoptThreadId: session.id, takeoverMode, allowedDirs: ["src/**"],
+  });
+  const status = (taskId) => call("task_status", { taskId });
+  const dispatch = (taskId, args = {}) => call("codex_dispatch", { taskId, instruction: "Continue the work", ...args });
+  const followup = (taskId, args = {}) => call("codex_followup", { taskId, question: "What did you find?", ...args });
+
+  await create("resume", sessions.unlocked, "resume");
+  assert.equal((await dispatch("resume")).threadId, sessions.unlocked.id);
+  assert.equal((await status("resume")).effectiveTakeoverMode, "resumed_in_place");
+  const retained = await call("emit_report", { taskId: "resume", summary: "Ready", keepSessionLocked: true });
+  assert.deepEqual(retained.handback, {
+    threadId: sessions.unlocked.id, adoptedFromThreadId: sessions.unlocked.id,
+    effectiveTakeoverMode: "resumed_in_place", sessionReleased: false,
+  });
+  assert.ok((await status("resume")).activeTurnId);
+  assert.equal(requests().filter((req) => req.method === "thread/unsubscribe").length, 0);
+
+  const released = await call("release_session", { taskId: "resume" });
+  assert.equal(released.ok, true);
+  assert.equal(released.releasedThreadId, sessions.unlocked.id);
+  assert.equal((await status("resume")).sessionReleased, true);
+  assert.equal((await status("resume")).activeTurnId, null);
+  await followup("resume");
+  assert.equal((await status("resume")).sessionReleased, false);
+  await call("release_session", { taskId: "resume" });
+  await dispatch("resume");
+  assert.equal((await status("resume")).sessionReleased, false);
+  assert.equal(requests().filter((req) => req.method === "thread/resume" && req.params.threadId === sessions.unlocked.id).length, 3);
+
+  for (const [id, run] of [["auto-dispatch", dispatch], ["auto-followup", followup]]) {
+    await create(id, sessions.locked, "auto");
+    const result = await run(id);
+    assert.ok(result.turnId);
+    const adopted = await status(id);
+    assert.equal(adopted.adoptedFromThreadId, sessions.locked.id);
+    assert.equal(adopted.adoptedFromTitle, sessions.locked.name);
+    assert.notEqual(adopted.codexThreadId, sessions.locked.id);
+    assert.equal(adopted.effectiveTakeoverMode, "forked_from_open_session");
+    const byTask = await call("read_session_context", { taskId: id });
+    assert.equal(byTask.threadId, adopted.codexThreadId);
+    assert.equal(byTask.title, "[YOPO 接管] Open refactor");
+    const log = await call("read_session_log", { taskId: id, limit: 5 });
+    const forkEvent = log.sessionLogs.find((entry) => entry.kind === "adopted_session_forked");
+    assert.equal(forkEvent?.threadId, adopted.codexThreadId);
+    const report = await call("emit_report", { taskId: id, summary: "Ready for handback" });
+    assert.deepEqual(report.handback, {
+      threadId: adopted.codexThreadId, adoptedFromThreadId: sessions.locked.id,
+      effectiveTakeoverMode: "forked_from_open_session", sessionReleased: true,
+    });
+    assert.equal((await status(id)).activeTurnId, null);
+    assert.equal((await status(id)).sessionReleased, true);
+    assert.ok(requests().some((req) => req.method === "thread/unsubscribe" && req.params.threadId === adopted.codexThreadId));
+  }
+
+  const resumeCount = () => requests().filter((req) => req.method === "thread/resume" && req.params.threadId === sessions.locked.id).length;
+  const previousResumes = resumeCount();
+  await create("direct-fork", sessions.locked, "fork");
+  await dispatch("direct-fork", { model: "mock-sol" });
+  assert.equal(resumeCount(), previousResumes);
+  const forks = requests().filter((req) => req.method === "thread/fork");
+  assert.equal(forks.length, 3);
+  for (const { params } of forks) {
+    assert.equal(params.threadId, sessions.locked.id);
+    assert.equal(params.cwd, sessions.locked.cwd);
+    assert.equal(params.newTitle, "[YOPO 接管] Open refactor");
+    assert.equal(params.approvalPolicy, "never");
+    assert.match(params.developerInstructions, /src\/\*\*/);
+  }
+  assert.equal(forks.at(-1).params.model, "mock-sol");
+
+  for (const [id, mode, session, tool, input, message] of [
+    ["strict-dispatch", "resume", sessions.locked, "warden_codex_dispatch", { instruction: "Resume" }, /active writer/],
+    ["strict-followup", "resume", sessions.locked, "warden_codex_followup", { question: "Resume?" }, /active writer/],
+    ["non-lock-error", "auto", sessions.corrupt, "warden_codex_dispatch", { instruction: "Resume" }, /storage unavailable/],
+  ]) {
+    await create(id, session, mode);
+    const rejected = await client.callTool(tool, { taskId: id, ...input });
+    assert.equal(rejected.isError, true);
+    assert.match(rejected.text, message);
+    const task = await status(id);
+    assert.equal(task.codexThreadId, null);
+    assert.equal(task.effectiveTakeoverMode, null);
+    assert.equal(task.todos[0].attempts, 0);
+  }
+  assert.equal(requests().filter((req) => req.method === "thread/fork").length, forks.length);
+
+  for (const [id, run] of [["fresh-dispatch", dispatch], ["fresh-followup", followup]]) {
+    await create(id, sessions.locked, "resume");
+    await run(id, { freshThread: true });
+    const fresh = await status(id);
+    assert.match(fresh.codexThreadId, /^thr_/);
+    assert.equal(fresh.effectiveTakeoverMode, null);
+  }
+  await create("reset-adoption", sessions.locked, "resume");
+  await call("codex_fresh_reset", { taskId: "reset-adoption" });
+  assert.match((await dispatch("reset-adoption")).threadId, /^thr_/);
+  assert.equal((await status("reset-adoption")).adoptedFromThreadId, null);
+
+  await create("release-before-start", sessions.unlocked, "auto");
+  assert.equal((await call("release_session", { taskId: "release-before-start" })).releasedThreadId, null);
+  assert.equal((await status("release-before-start")).sessionReleased, true);
+
+  const [dispatched, handback] = await Promise.all([
+    dispatch("release-before-start"),
+    call("release_session", { taskId: "release-before-start" }),
+  ]);
+  assert.equal(handback.releasedThreadId, dispatched.threadId);
+  assert.equal((await status("release-before-start")).sessionReleased, true);
+  assert.equal((await status("release-before-start")).activeTurnId, null);
+});
+
+test("A delivery report records best-effort handback when unsubscribe fails", async (t) => {
+  const { client, sessions } = takeoverFixture(t, { failUnsubscribe: true });
+  const taskId = "failed-unsubscribe";
+  await client.requireTool("warden_task_create", {
+    taskId, goal: "Summarize takeover", adoptThreadId: sessions.unlocked.id,
+  });
+  await client.requireTool("warden_codex_dispatch", { taskId, instruction: "Summarize the session" });
+  const release = await client.callTool("warden_release_session", { taskId });
+  assert.equal(release.isError, true);
+  assert.match(release.text, /Unsubscribe failed/);
+  assert.equal((await client.requireTool("warden_task_status", { taskId })).sessionReleased, false);
+
+  const report = await client.requireTool("warden_emit_report", { taskId, summary: "Completed the summary" });
+  assert.equal(report.handback.sessionReleased, true);
+  assert.match(report.sessionReleaseWarning, /did not confirm unsubscribe/);
+  const status = await client.requireTool("warden_task_status", { taskId });
+  assert.equal(status.sessionReleased, true);
+  assert.equal(status.activeTurnId, null);
+});
+
+test("Both CLIs list or release sessions and support task takeover or context", async (t) => {
+  const { env, client, sessions, primary } = takeoverFixture(t);
+  const run = (cli, ...args) => {
+    const result = spawnSync(process.execPath, [cli, ...args], { env, encoding: "utf8", timeout: 5000 });
+    assert.equal(result.status, 0, result.stderr || result.error?.message);
+    return JSON.parse(result.stdout);
+  };
+  for (const cli of [taskCliPath, codexCliPath]) {
+    const list = run(cli, "sessions", "--profile", "default", "--query", "check", "--cwd", primary, "--limit", "1", "--all");
+    assert.equal(list.sessions[0].threadId, sessions.archived.id);
+    assert.equal(list.sessions.length, 1);
+  }
+  const takeover = run(taskCliPath, "takeover", "--session", "latest", "--goal", "Resume investigation",
+    "--id", "cli-takeover", "--profile", "default", "--mode", "fork", "--allowed", "src/**",
+    "--gate", "node --version", "--todo", "Verify checksum", "--no-charter");
+  assert.equal(takeover.adoptedFromThreadId, sessions.locked.id);
+  assert.equal(takeover.cwd, sessions.locked.cwd);
+  assert.equal(takeover.takeoverMode, "fork");
+  const persisted = run(taskCliPath, "status", "cli-takeover");
+  assert.equal(persisted.enableCharterChecks, false);
+  assert.deepEqual(persisted.allowedDirs, ["src/**"]);
+  assert.deepEqual(persisted.gateCommands, ["node --version"]);
+  assert.equal(persisted.todos[0].title, "Verify checksum");
+
+  const created = run(taskCliPath, "create", "--adopt", "checksum", "--mode", "resume", "--id", "cli-create", "--goal", "Continue");
+  assert.equal(created.adoptedFromThreadId, sessions.unlocked.id);
+  assert.equal(created.cwd, primary);
+  for (const target of [sessions.unlocked.id, "cli-create"]) {
+    const context = run(codexCliPath, "context", target, "--profile", "default", "--max-turns", "1");
+    assert.equal(context.threadId, sessions.unlocked.id);
+    assert.deepEqual(context.turns.map((turn) => turn.id), ["newer-turn"]);
+  }
+
+  const resumed = await client.requireTool("warden_codex_dispatch", { taskId: "cli-create", instruction: "Continue" });
+  assert.equal(run(taskCliPath, "release", "cli-create").releasedThreadId, resumed.threadId);
+  const forked = await client.requireTool("warden_codex_dispatch", { taskId: "cli-takeover", instruction: "Continue" });
+  assert.equal(run(codexCliPath, "release", "cli-takeover").releasedThreadId, forked.threadId);
+  for (const taskId of ["cli-create", "cli-takeover"]) {
+    const task = run(taskCliPath, "status", taskId);
+    assert.equal(task.sessionReleased, true);
+    assert.equal(task.activeTurnId, null);
+  }
+});
 
 test("MCP E2E v1.0: Session Log inspection, stall->steer recovery, Clean-Slate Fresh Session Reset + human notes, and 4-part evidence v2 report", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "yopo-mcp-e2e-v10-"));

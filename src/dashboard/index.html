@@ -190,6 +190,10 @@
   </nav>
 
   <main>
+    <details class="card" open>
+      <summary>🚀 新手三步引导：聊累了一键接管 GPT · 挂机验收 · 无损交还 Codex</summary>
+      <p class="muted">① 在下方扫描并点选你正在打开/聊到一半的 Codex 会话（或直接在 Antigravity 对话框说“用 yopo 接管我刚才的会话”）；② Warden 硬性禁读业务源码，等 GPT 每轮结束自动追问验收并唤醒会话；③ 完工自动释放写锁（也可随时点「释放写锁」），切回 Codex 即可在原会话/接管会话无缝接着聊。</p>
+    </details>
     <!-- TAB 1: Per-Agent Autonomous Configuration -->
     <section id="tab-agents" class="tab-pane active">
       <div class="card">
@@ -305,6 +309,22 @@
 
     <!-- TAB 3: Todo Wall, Session Log Inspector & Clean-Slate Reset -->
     <section id="tab-tasks" class="tab-pane">
+      <div class="card">
+        <h3>🎯 一键接管现有 Codex 会话 / 新建监督任务</h3>
+        <div class="grid-3">
+          <div><label>Profile</label><select id="takeover-profile"><option value="default">default</option></select></div>
+          <div><label>关键词</label><input id="session-query" placeholder="标题、目录或会话 ID" /></div>
+          <div class="btn-row" style="align-items:end"><button class="btn" onclick="scanSessions()">🔄 扫描本机现有 Codex 会话</button></div>
+        </div>
+        <div id="sessions-list"></div><div id="session-preview" class="cmd-box" style="display:none"></div>
+        <label>Goal</label><textarea id="takeover-goal" placeholder="描述监督任务目标"></textarea>
+        <label>Working Directory</label><input id="takeover-cwd" placeholder="选择会话后自动填入，也可填写工作区路径" />
+        <label>Takeover Mode</label><select id="takeover-mode"><option value="auto">auto（推荐）</option><option value="fork">fork</option><option value="resume">resume</option></select>
+        <label>Gate Command（可选）</label><input id="takeover-gate" placeholder="npm test" />
+        <label>Allowed Glob（可选）</label><input id="takeover-allowed" placeholder="src/**" />
+        <input id="adopt-thread-id" type="hidden"><input id="adopt-thread-title" type="hidden">
+        <div class="btn-row"><button class="btn primary" onclick="createTakeoverTask()">🚀 创建接管任务</button><button class="btn" onclick="clearTakeoverSelection()">清除会话选择，从零创建</button></div>
+      </div>
       <div class="split-task">
         <div>
           <div class="card">
@@ -404,6 +424,25 @@
       sel.innerHTML = `<option value="">（跟随任务默认槽位）</option>` +
         state.profiles.map((p) => `<option value="${esc(p.name)}">${esc(p.name)} (${esc(p.kind)})</option>`).join("");
       sel.value = cur;
+      const takeover = document.getElementById("takeover-profile");
+      if (takeover) takeover.innerHTML = `<option value="default">default</option>` + state.profiles.map((p) => `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join("");
+    }
+
+    async function scanSessions() {
+      try {
+        const params = new URLSearchParams({ profile: document.getElementById("takeover-profile").value, query: document.getElementById("session-query").value });
+        const data = await api(`/api/codex/sessions?${params}`);
+        document.getElementById("sessions-list").innerHTML = (data.sessions || []).map((s, i) => `<div class="card"><strong>${esc(s.title)}</strong><div class="muted mono">${esc(s.cwd)} · ${esc(s.updatedAt || "")}</div><span class="badge ${s.isBusy ? "readonly" : "normal"}">${s.isBusy ? "🟡 桌面端打开中 · 自动克隆上下文无感接管 (fork)" : "🟢 空闲 · 原地接管 (resume)"}</span><div class="btn-row"><button class="btn" onclick="previewSession(${i})">👁 预览最近对话</button><button class="btn primary" onclick="chooseSession(${i})">⚡ 选此会话接管</button></div></div>`).join("") || `<p class="muted">没有找到会话</p>`;
+        window.scannedSessions = data.sessions || [];
+      } catch (e) { toast(e.message, true); }
+    }
+    async function previewSession(index) {
+      try { const s = window.scannedSessions[index]; const data = await api(`/api/codex/sessions/context?profile=${encodeURIComponent(document.getElementById("takeover-profile").value)}&threadId=${encodeURIComponent(s.threadId)}`); const box = document.getElementById("session-preview"); box.style.display = "block"; box.innerHTML = (data.context.messages || []).map((m) => `<div><strong>${esc(m.role)}</strong><pre>${esc(m.text)}</pre></div>`).join(""); } catch (e) { toast(e.message, true); }
+    }
+    function chooseSession(i) { const s = window.scannedSessions[i]; document.getElementById("adopt-thread-id").value = s.threadId; document.getElementById("adopt-thread-title").value = s.title; document.getElementById("takeover-cwd").value = s.cwd; toast("已选择会话"); }
+    function clearTakeoverSelection() { document.getElementById("adopt-thread-id").value = ""; document.getElementById("adopt-thread-title").value = ""; }
+    async function createTakeoverTask() {
+      try { const task = (await api("/api/tasks/create", { goal: document.getElementById("takeover-goal").value, cwd: document.getElementById("takeover-cwd").value, profile: document.getElementById("takeover-profile").value, takeoverMode: document.getElementById("takeover-mode").value, adoptThreadId: document.getElementById("adopt-thread-id").value || undefined, adoptThreadTitle: document.getElementById("adopt-thread-title").value || undefined, gateCommands: document.getElementById("takeover-gate").value ? [document.getElementById("takeover-gate").value] : [], allowedDirs: document.getElementById("takeover-allowed").value ? [document.getElementById("takeover-allowed").value] : [] })).task; toast("接管任务已创建"); state.selectedTaskId = task.id; await refreshAll(); } catch (e) { toast(e.message, true); }
     }
 
     function renderAgents() {
@@ -744,12 +783,17 @@
               </div>
             `;
           }).join("");
+      const terminal = ["completed", "blocked", "failed"].includes(task.status);
+      const actualMode = task.effectiveTakeoverMode || task.resolvedTakeoverMode || task.takeoverResolution || task.takeoverApplied || (task.forkedFromAdoptedThread ? "fork" : null) || (task.codexThreadId && task.codexThreadId !== task.adoptedFromThreadId ? "fork" : task.adoptedFromThreadId ? "resume" : null);
+      const adoptedTitle = task.adoptedFromThreadTitle || task.adoptedThreadTitle || task.adoptThreadTitle || task.adoptedFromThreadId;
+      const takeoverHtml = task.adoptedFromThreadId ? `<div class="card"><h3>会话接管信息</h3><div>接管自原会话：${esc(adoptedTitle)} <span class="mono">(${esc(task.adoptedFromThreadId)})</span></div><div>接管策略：${esc(task.takeoverMode || "auto")}</div><div>实际生效：${actualMode === "fork" ? "桌面端占锁自动 Fork" : actualMode === "resume" ? "原地续接" : "等待分配会话"}</div><div>会话锁状态：${task.sessionReleased || terminal ? "已释放可回 Codex 续聊" : "监督中"}</div>${!task.sessionReleased && !terminal ? `<div class="btn-row"><button class="btn warn" onclick="releaseTaskSession('${esc(task.id)}')">🔓 释放会话写锁 · 交还 Codex 手动续聊</button></div>` : ""}</div>` : "";
 
       pane.innerHTML = `
         <div class="card">
           <h3><span>任务契约：${esc(task.id)}</span><span class="mono muted">当前会话: ${esc(task.codexThreadId || "（干净待新建）")}</span></h3>
           <div class="muted">目标: ${esc(task.goal)}</div>
           <div class="muted mono">工作区: ${esc(task.cwd)} | 授权范围: ${esc((task.allowedDirs || []).join(", ") || "全工作区")}</div>
+          ${takeoverHtml}
           <h4 style="margin:12px 0 6px;font-size:13px">Todo 墙串行进度</h4>
           ${todosHtml}
 
@@ -777,6 +821,10 @@
         <h3 style="margin:16px 0 8px">🔍 Codex 真实 Session 日志对账时间线（不看源码也能一眼识破骗局）</h3>
         ${logsHtml}
       `;
+    }
+
+    async function releaseTaskSession(taskId) {
+      try { await api("/api/tasks/release", { taskId }); toast("写锁已释放，可以切回 Codex 续聊"); await loadTaskDetail(taskId); await refreshAll(); } catch (e) { toast(e.message, true); }
     }
 
     async function sendHumanNote(taskId) {

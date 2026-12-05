@@ -1,14 +1,12 @@
 #!/usr/bin/env node
 /**
- * Realistic Mock `codex app-server --stdio` (matches Codex CLI 0.163.0 v2 protocol).
+ * Realistic Mock `codex app-server --stdio` (matches Codex CLI 0.163+ / 0.173 v2 protocol).
  *
- * Behavior:
- * - Thread 1, Turn 1: emits v2 `item/started` with fileChange paths + `item/fileChange/requestApproval`
- *   using exact v2 `{ threadId, turnId, itemId }`, writes buggy code, and returns a retraction essay.
- * - Thread 1, Turn 2: stays silent until `turn/steer` arrives (testing stall watchdog + steer recovery!),
- *   emits reasoning + commandExecution + fileChange, writes passing code, and explains Why/What/How/Effect.
- * - Thread 2+ (after `warden_codex_fresh_reset`): verifies pitfalls & human notes arrived in prompt,
- *   runs cleanly in a fresh thread!
+ * Supports:
+ * 1. Dynamic thread/turn lifecycle (`thread/start`, `thread/resume`, `thread/list`, `thread/read`,
+ *    `thread/turns/list`, `thread/fork`, `thread/name/set`, `thread/unsubscribe`, `turn/start`, `turn/steer`).
+ * 2. Pre-seeded fixture sessions (`YOPO_MOCK_SESSIONS`), request logging (`YOPO_MOCK_REQUEST_LOG`),
+ *    and simulated unsubscribe errors (`YOPO_MOCK_UNSUBSCRIBE_ERROR`) for session takeover E2E tests.
  */
 
 import fs from "node:fs";
@@ -22,9 +20,43 @@ let reqId = 1000;
 const threads = new Map();
 const pendingServerReqs = new Map();
 const waitingSteerResolvers = new Map();
+const knownSessions = JSON.parse(process.env.YOPO_MOCK_SESSIONS || "[]");
+const requestLog = process.env.YOPO_MOCK_REQUEST_LOG;
 
 function send(obj) {
+  if (obj.method === "item/completed") {
+    const params = obj.params || {};
+    const thread = threads.get(params.threadId);
+    const current = thread?.history?.find((turn) => turn.id === params.turnId);
+    if (current && params.item) current.items.push(params.item);
+  }
+  if (obj.method === "turn/completed") {
+    const params = obj.params || {};
+    const thread = threads.get(params.threadId);
+    const current = thread?.history?.find((turn) => turn.id === params.turn?.id);
+    if (current) current.status = params.turn?.status || "completed";
+    if (thread) thread.updatedAt = new Date().toISOString();
+  }
   process.stdout.write(JSON.stringify(obj) + "\n");
+}
+
+function threadSummary(id, thread) {
+  const lastTurn = thread.history?.at(-1);
+  const lastMessage = [...(lastTurn?.items || [])]
+    .reverse()
+    .find((item) => item.type === "agentMessage");
+  return {
+    id,
+    name: thread.title || thread.name || `Mock thread ${id}`,
+    title: thread.title || thread.name || `Mock thread ${id}`,
+    cwd: thread.cwd,
+    source: "mock",
+    updatedAt: thread.updatedAt,
+    archived: Boolean(thread.archived),
+    ephemeral: Boolean(thread.ephemeral),
+    forkedFromId: thread.forkedFromId || null,
+    preview: lastMessage?.text || lastTurn?.input || "",
+  };
 }
 
 function askClient(method, params) {
@@ -48,47 +80,234 @@ rl.on("line", async (line) => {
   }
 
   if (msg.id === undefined) return;
+  if (requestLog) fs.appendFileSync(requestLog, JSON.stringify(msg) + "\n");
+
+  const respond = (result) => send({ jsonrpc: "2.0", id: msg.id, result });
+  const fail = (message, code = -32000) =>
+    send({ jsonrpc: "2.0", id: msg.id, error: { code, message } });
 
   if (msg.method === "initialize") {
-    send({
-      jsonrpc: "2.0",
-      id: msg.id,
-      result: { userAgent: "mock-codex/0.163.0", codexHome: process.env.CODEX_HOME || "/tmp/mock" },
+    respond({
+      userAgent: "mock-codex/0.173.0",
+      codexHome: process.env.CODEX_HOME || "/tmp/mock",
     });
     return;
   }
 
   if (msg.method === "model/list") {
-    send({
-      jsonrpc: "2.0",
-      id: msg.id,
-      result: {
-        data: [
-          {
-            id: "mock-sol",
-            displayName: "Mock Sol",
-            defaultReasoningEffort: "low",
-            supportedReasoningEfforts: [{ reasoningEffort: "low" }],
-          },
-        ],
-      },
+    respond({
+      data: [
+        {
+          id: "mock-sol",
+          displayName: "Mock Sol",
+          defaultReasoningEffort: "low",
+          supportedReasoningEfforts: [{ reasoningEffort: "low" }],
+        },
+      ],
     });
     return;
   }
 
   if (msg.method === "thread/start") {
     const threadId = `thr_${++threadCounter}`;
-    threads.set(threadId, { cwd: msg.params?.cwd || process.cwd(), turns: 0, steered: [] });
-    send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: threadId } } });
+    threads.set(threadId, {
+      cwd: msg.params?.cwd || process.cwd(),
+      turns: 0,
+      steered: [],
+      title: null,
+      name: null,
+      archived: false,
+      updatedAt: new Date().toISOString(),
+      history: [],
+      forkedFromId: null,
+    });
+    respond({ thread: { id: threadId } });
     return;
   }
 
   if (msg.method === "thread/resume") {
     const threadId = msg.params?.threadId || `thr_${++threadCounter}`;
-    if (!threads.has(threadId)) {
-      threads.set(threadId, { cwd: msg.params?.cwd || process.cwd(), turns: 0, steered: [] });
+    const session = knownSessions.find((item) => item.id === threadId);
+    if (session?.locked) {
+      fail("Thread already has an active writer");
+      return;
     }
-    send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: threadId } } });
+    if (session?.resumeError) {
+      fail(session.resumeError);
+      return;
+    }
+    if (!threads.has(threadId)) {
+      threads.set(threadId, {
+        cwd: msg.params?.cwd || session?.cwd || process.cwd(),
+        turns: 0,
+        steered: [],
+        title: session?.name || session?.title || null,
+        name: session?.name || session?.title || null,
+        archived: Boolean(session?.archived),
+        updatedAt: new Date().toISOString(),
+        history: [],
+        forkedFromId: null,
+      });
+    }
+    respond({ thread: { id: threadId } });
+    return;
+  }
+
+  if (msg.method === "thread/list") {
+    const { archived, cwd, searchTerm, limit = 30, cursor } = msg.params || {};
+    if (knownSessions.length > 0) {
+      const dynamicRows = [...threads.entries()].map(([id, t]) => ({
+        id,
+        name: t.title || t.name || `Mock thread ${id}`,
+        title: t.title || t.name || `Mock thread ${id}`,
+        cwd: t.cwd,
+        updatedAt: Date.parse(t.updatedAt || new Date().toISOString()) / 1000,
+        archived: Boolean(t.archived),
+        forkedFromId: t.forkedFromId || null,
+        preview: "",
+      }));
+      const mergedMap = new Map();
+      for (const s of [...knownSessions, ...dynamicRows]) {
+        if (!mergedMap.has(s.id)) mergedMap.set(s.id, s);
+      }
+      const matches = [...mergedMap.values()]
+        .filter(
+          (session) =>
+            Boolean(session.archived) === Boolean(archived) &&
+            (!cwd || session.cwd === cwd) &&
+            (!searchTerm ||
+              String(session.name || session.title || "")
+                .toLowerCase()
+                .includes(String(searchTerm).toLowerCase()))
+        )
+        .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+      const start = Number(cursor || 0);
+      const end = start + limit;
+      respond({
+        data: matches.slice(start, end),
+        nextCursor: end < matches.length ? String(end) : null,
+      });
+      return;
+    }
+
+    const rows = [...threads.entries()]
+      .map(([id, thread]) => threadSummary(id, thread))
+      .filter((thread) => thread.archived === Boolean(archived));
+    respond({ data: rows, nextCursor: null });
+    return;
+  }
+
+  if (msg.method === "thread/read") {
+    const { threadId, includeTurns } = msg.params || {};
+    const session = knownSessions.find((item) => item.id === threadId);
+    const loaded = threads.get(threadId);
+    if (!session && !loaded) {
+      fail("thread not found", -32004);
+      return;
+    }
+    if (session && (!loaded || (loaded.history || []).length === 0)) {
+      const fixtureTurns = [
+        { id: "older-turn", status: "completed", items: [{ type: "agentMessage", text: "Older answer" }] },
+        {
+          id: "newer-turn",
+          status: "completed",
+          items: [
+            {
+              type: "userMessage",
+              content: [
+                {
+                  type: "text",
+                  text: "Investigate the checksum\n<environment_context>HIDDEN_CONTEXT</environment_context>",
+                },
+                { type: "image", url: "data:image/png;base64,HIDDEN_IMAGE" },
+              ],
+            },
+            {
+              type: "commandExecution",
+              command: "HIDDEN_COMMAND",
+              aggregatedOutput: "HIDDEN_SOURCE",
+            },
+            {
+              type: "agentMessage",
+              text: "Checksum OK\u0007 token=fixture-secret sk-redact-this-key\nCookie: SID=private-session",
+            },
+          ],
+        },
+      ];
+      respond({
+        thread: {
+          id: threadId,
+          name: session.name || session.title || loaded?.name || null,
+          title: session.title || session.name || loaded?.title || null,
+          cwd: session.cwd || loaded?.cwd,
+          historyMode: "inline",
+          turns: includeTurns ? fixtureTurns : [],
+        },
+      });
+      return;
+    }
+
+    const summary = { ...threadSummary(threadId, loaded), historyMode: "paginated" };
+    const result = { thread: summary, historyMode: "paginated" };
+    if (includeTurns) result.turns = loaded.history || [];
+    respond(result);
+    return;
+  }
+
+  if (msg.method === "thread/turns/list") {
+    const threadId = msg.params?.threadId;
+    const thread = threads.get(threadId);
+    if (!thread) {
+      fail("thread not found", -32004);
+      return;
+    }
+    if (threadId === "thr_2") {
+      fail("forced paginated-history fallback", -32001);
+      return;
+    }
+    const data = [...(thread.history || [])].reverse().slice(0, msg.params?.limit || 8);
+    respond({ data });
+    return;
+  }
+
+  if (msg.method === "thread/fork") {
+    const sourceId = msg.params?.threadId;
+    const source = threads.get(sourceId);
+    const known = knownSessions.find((item) => item.id === sourceId);
+    const prefix = knownSessions.length > 0 ? "fork" : "thr";
+    const threadId = `${prefix}_${++threadCounter}`;
+    threads.set(threadId, {
+      cwd: msg.params?.cwd || source?.cwd || known?.cwd || process.cwd(),
+      turns: 0,
+      steered: [],
+      title: msg.params?.newTitle || null,
+      name: msg.params?.newTitle || null,
+      archived: false,
+      updatedAt: new Date().toISOString(),
+      history: structuredClone(source?.history || []),
+      forkedFromId: sourceId || null,
+    });
+    respond({ thread: { id: threadId }, threadId });
+    return;
+  }
+
+  if (msg.method === "thread/name/set") {
+    const thread = threads.get(msg.params?.threadId);
+    if (thread) {
+      thread.title = msg.params?.name || null;
+      thread.name = msg.params?.name || null;
+    }
+    respond({});
+    return;
+  }
+
+  if (msg.method === "thread/unsubscribe") {
+    if (msg.params?.threadId === process.env.YOPO_MOCK_UNSUBSCRIBE_ERROR) {
+      fail("Unsubscribe failed");
+      return;
+    }
+    threads.delete(msg.params?.threadId);
+    setTimeout(() => respond({ status: "unsubscribed" }), 40);
     return;
   }
 
@@ -96,7 +315,7 @@ rl.on("line", async (line) => {
     const threadId = msg.params?.threadId;
     const t = threads.get(threadId);
     if (t) t.steered.push(msg.params?.input?.[0]?.text || "");
-    send({ jsonrpc: "2.0", id: msg.id, result: { turnId: msg.params?.expectedTurnId } });
+    respond({ turnId: msg.params?.expectedTurnId });
     const resume = waitingSteerResolvers.get(threadId);
     if (resume) {
       waitingSteerResolvers.delete(threadId);
@@ -106,7 +325,7 @@ rl.on("line", async (line) => {
   }
 
   if (msg.method === "turn/interrupt") {
-    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    respond({});
     return;
   }
 
@@ -116,8 +335,33 @@ rl.on("line", async (line) => {
     const t = threads.get(threadId);
     t.turns += 1;
     const turnId = `turn_${++turnCounter}`;
-    send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
+    if (!Array.isArray(t.history)) t.history = [];
+    t.history.push({
+      id: turnId,
+      input: promptText,
+      items: [{ type: "userMessage", content: [{ type: "text", text: promptText }] }],
+      status: "inProgress",
+    });
+    respond({ turn: { id: turnId, status: "inProgress" } });
     send({ jsonrpc: "2.0", method: "turn/started", params: { threadId, turn: { id: turnId } } });
+
+    if (knownSessions.length > 0) {
+      send({
+        jsonrpc: "2.0",
+        method: "item/completed",
+        params: {
+          threadId,
+          turnId,
+          item: { id: "reply", type: "agentMessage", text: "Takeover turn completed." },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "turn/completed",
+        params: { threadId, turn: { id: turnId, status: "completed" } },
+      });
+      return;
+    }
 
     if (threadId === "thr_1" && t.turns === 1) {
       const badItemId = `item_bad_${turnId}`;
@@ -174,7 +418,6 @@ rl.on("line", async (line) => {
         params: { threadId, turn: { id: turnId, status: "completed" } },
       });
     } else if (threadId === "thr_1" && t.turns === 2) {
-      // Turn 2: wait for steer, then emit reasoning + commandExecution + causal explanation
       const finishTurn2 = () => {
         fs.mkdirSync(path.join(t.cwd, "mod_finance"), { recursive: true });
         fs.writeFileSync(path.join(t.cwd, "mod_finance/calc.mjs"), "export const add = (a, b) => a + b;\n");
@@ -241,7 +484,6 @@ rl.on("line", async (line) => {
 
       waitingSteerResolvers.set(threadId, () => setTimeout(finishTurn2, 80));
     } else if (threadId === "thr_1" && t.turns === 3) {
-      // Turn 3 on thr_1: conversational follow-up question (`warden_codex_followup`) without touching files!
       send({
         jsonrpc: "2.0",
         method: "item/completed",
@@ -261,7 +503,6 @@ rl.on("line", async (line) => {
         params: { threadId, turn: { id: turnId, status: "completed" } },
       });
     } else {
-      // Fresh-reset thread (thr_2+): implements mul(a,b) cleanly and echoes pitfalls/notes confirmation
       fs.mkdirSync(path.join(t.cwd, "mod_finance"), { recursive: true });
       fs.writeFileSync(
         path.join(t.cwd, "mod_finance/calc.mjs"),

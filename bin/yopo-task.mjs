@@ -16,12 +16,15 @@ import {
 } from "../src/task-store.mjs";
 import { captureGitBaseline } from "../src/gate-runner.mjs";
 import { assertSafeTaskCwd } from "../src/paths.mjs";
+import { closePool, handleToolCall, resolveTaskSessionAdoption } from "../src/mcp-server.mjs";
 
 function printHelp() {
   console.log(`yopo-task — Parent/Human-only task contract & gate waiver CLI
 
 Usage:
-  yopo-task create --goal "<goal>" --cwd <dir> [options]
+  yopo-task create --goal "<goal>" [--cwd <dir>] [options]
+    --adopt <session>         Session ID, prefix, latest, or keyword (supplies cwd when omitted)
+    --mode <mode>             auto (default) | resume | fork
     --id <taskId>             Explicit task ID (fails if already exists)
     --profile <name>          Codex profile (defaults to configured defaultProfile)
     --model <id>              Optional Codex model override
@@ -32,6 +35,9 @@ Usage:
     --todo <title>            Serial Todo item (repeatable)
     --no-charter              Disable built-in charter static checks
 
+  yopo-task sessions [--profile <name>] [--cwd <dir>] [--query <keyword>] [--limit 20] [--all]
+  yopo-task takeover --session <id|latest|keyword> --goal "<goal>" [create options]
+  yopo-task release <taskId>
   yopo-task list
   yopo-task status <taskId>
   yopo-task waive  <taskId> <todoId> --reason "<why>"
@@ -79,6 +85,25 @@ async function main() {
     return;
   }
 
+  if (cmd === "sessions") {
+    const result = await handleToolCall("warden_list_sessions", {
+      profile: flags.profile,
+      cwd: flags.cwd,
+      query: flags.query,
+      limit: flags.limit === undefined ? undefined : Number(String(flags.limit)),
+      includeArchived: Boolean(flags.all),
+    });
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  if (cmd === "release") {
+    if (!positional[1]) throw new Error("Usage: yopo-task release <taskId>");
+    const result = await handleToolCall("warden_release_session", { taskId: positional[1] });
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
   if (cmd === "status") {
     const id = positional[1];
     if (!id) {
@@ -101,10 +126,13 @@ async function main() {
     return;
   }
 
-  if (cmd === "create") {
-    if (!flags.goal || !flags.cwd) {
-      console.error('Usage: yopo-task create --goal "..." --cwd <dir> [--allowed ...] [--gate ...] [--todo ...]');
-      process.exit(1);
+  if (cmd === "create" || cmd === "takeover") {
+    const selector = cmd === "takeover" ? flags.session : flags.adopt;
+    if (cmd === "takeover" && typeof selector !== "string") {
+      throw new Error("takeover requires --session <id|latest|keyword>");
+    }
+    if (typeof flags.goal !== "string" || (!flags.cwd && selector === undefined)) {
+      throw new Error('Provide --goal "<goal>" and either --cwd <dir> or a session selector.');
     }
     const allowedDirs = (flags.allowed || [])
       .flatMap((s) => String(s).split(","))
@@ -112,7 +140,12 @@ async function main() {
       .filter(Boolean);
     const gateCommands = (flags.gate || []).map((s) => String(s).trim()).filter(Boolean);
     const todos = (flags.todo || []).map((s) => String(s).trim()).filter(Boolean);
-    const resolvedCwd = assertSafeTaskCwd(path.resolve(flags.cwd));
+    const adoption = selector === undefined ? {} : await resolveTaskSessionAdoption({
+      profile: flags.profile,
+      adoptThreadId: selector,
+      cwd: flags.cwd,
+    });
+    const resolvedCwd = adoption.cwd || assertSafeTaskCwd(path.resolve(flags.cwd));
     const gitBaseline = await captureGitBaseline(resolvedCwd);
 
     const task = createTask({
@@ -129,6 +162,8 @@ async function main() {
       todos,
       createdBy: "parent",
       gitBaseline,
+      ...adoption,
+      takeoverMode: flags.mode,
     });
 
     console.log(
@@ -138,6 +173,9 @@ async function main() {
           taskId: task.id,
           profile: task.profile,
           cwd: task.cwd,
+          adoptedFromThreadId: task.adoptedFromThreadId,
+          adoptedFromTitle: task.adoptedFromTitle,
+          takeoverMode: task.takeoverMode,
           allowedDirs: task.allowedDirs,
           gateCommands: task.gateCommands,
           gitBaseline: {
@@ -159,7 +197,9 @@ async function main() {
   process.exit(1);
 }
 
-main().catch((err) => {
-  console.error(err.message);
-  process.exit(1);
-});
+main()
+  .catch((err) => {
+    console.error(err.message);
+    process.exitCode = 1;
+  })
+  .finally(closePool);

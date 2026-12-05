@@ -30,6 +30,7 @@ import {
   sanitizeGitRevertPrefixes,
 } from "./paths.mjs";
 import { getProfile, resolveProfileApiKey } from "./profile-store.mjs";
+import { cleanSessionUserOrAgentText, normalizeSessionUpdatedAt } from "./codex-sessions.mjs";
 
 const CHAT_TOOLS = [
   {
@@ -362,12 +363,18 @@ export class DirectApiProfileConnection {
   _initThreadRecord(threadId, { cwd, model, sandbox = "workspace-write", allowedDirs = [], developerInstructions = null }) {
     const resolvedCwd = assertSafeTaskCwd(cwd);
     const sysPrompt = developerInstructions || "You are a concise, accurate software engineering assistant.";
+    const now = new Date().toISOString();
     this.threads.set(threadId, {
       cwd: resolvedCwd,
       model: model || this.profile.model,
       effort: this.profile.effort || null,
       sandbox,
       allowedDirs,
+      createdAt: now,
+      updatedAt: now,
+      title: null,
+      archived: false,
+      forkedFromId: null,
       messages: [{ role: "system", content: sysPrompt }],
     });
     return { threadId };
@@ -385,11 +392,129 @@ export class DirectApiProfileConnection {
     const existing = this.threads.get(threadId);
     if (cwd) existing.cwd = assertSafeTaskCwd(cwd);
     if (allowedDirs) existing.allowedDirs = allowedDirs;
+    existing.updatedAt = new Date().toISOString();
     return { threadId };
   }
 
   get threadMeta() {
     return this.threads;
+  }
+
+  async listThreads({ limit = 25, includeArchived = false, cwd = null, query = null } = {}) {
+    await this.ensureConnected();
+    const cwdKey = cwd ? resolveSafePath(cwd) : null;
+    const needle = query === null || query === undefined ? null : String(query).toLowerCase();
+    return [...this.threads.entries()]
+      .map(([id, thread]) => {
+        const userMessages = thread.messages.filter((message) => message.role === "user");
+        const assistantMessages = thread.messages.filter((message) => message.role === "assistant");
+        const title = thread.title || cleanSessionUserOrAgentText(userMessages[0]?.content || "", { maxChars: 120 });
+        const preview = cleanSessionUserOrAgentText(
+          assistantMessages.at(-1)?.content || userMessages.at(-1)?.content || "",
+          { maxChars: 300 }
+        );
+        return {
+          id,
+          title,
+          cwd: thread.cwd,
+          source: this.profileName,
+          updatedAt: normalizeSessionUpdatedAt(thread.updatedAt),
+          archived: Boolean(thread.archived),
+          forkedFromId: thread.forkedFromId || null,
+          writerLocked: false,
+          recommendedTakeoverMode: "resume",
+          preview,
+        };
+      })
+      .filter((thread) => includeArchived || !thread.archived)
+      .filter((thread) => !cwdKey || resolveSafePath(thread.cwd) === cwdKey)
+      .filter((thread) => !needle || [thread.id, thread.title, thread.cwd, thread.preview].some((value) => String(value || "").toLowerCase().includes(needle)))
+      .sort((a, b) => (Date.parse(b.updatedAt || "") || 0) - (Date.parse(a.updatedAt || "") || 0))
+      .slice(0, Math.max(0, Number(limit) || 0));
+  }
+
+  async readThreadContext({ threadId, maxTurns = 8, maxChars = 12000 } = {}) {
+    const thread = this.threads.get(threadId);
+    if (!thread) throw new Error(`Direct API thread not found: ${threadId}`);
+    const turns = [...this.turns.values()]
+      .filter((turn) => turn.threadId === threadId)
+      .sort((a, b) => a.startedAt - b.startedAt);
+    const turnLimit = Math.max(0, Number(maxTurns) || 0);
+    const selected = turnLimit === 0 ? [] : turns.slice(-turnLimit);
+    let remaining = Number.isFinite(Number(maxChars)) ? Math.max(0, Number(maxChars)) : 0;
+    let truncated = selected.length < turns.length;
+    const consumeBudget = (rawText) => {
+      const cleaned = cleanSessionUserOrAgentText(rawText, { maxChars: Number.MAX_SAFE_INTEGER });
+      if (cleaned.length <= remaining) {
+        remaining -= cleaned.length;
+        return cleaned;
+      }
+      let end = remaining;
+      if (end > 0 && /[\uD800-\uDBFF]/.test(cleaned[end - 1])) end -= 1;
+      const text = cleaned.slice(0, end).trimEnd();
+      remaining -= text.length;
+      truncated = true;
+      return text;
+    };
+    const messages = [];
+    for (const turn of selected) {
+      for (const item of [
+        { role: "user", text: turn.userText || "" },
+        { role: "assistant", text: turn.finalMessage || "" },
+      ]) {
+        if (!item.text) continue;
+        const clean = consumeBudget(item.text);
+        if (clean) messages.push({ role: item.role, text: clean });
+      }
+    }
+    const recentCommands = [];
+    for (const command of selected.flatMap((turn) => turn.commands || [])) {
+      const text = consumeBudget(command.command || "");
+      if (text) recentCommands.push({ command: text, exitCode: command.exitCode });
+    }
+    const recentTouchedFiles = [];
+    const touchedFiles = [...new Set(selected.flatMap((turn) => (turn.fileChanges || []).map((change) => change.path).filter(Boolean)))];
+    for (const file of touchedFiles) {
+      const text = consumeBudget(file);
+      if (text) recentTouchedFiles.push(text);
+    }
+    const userMessages = thread.messages.filter((message) => message.role === "user");
+    return {
+      threadId,
+      title: thread.title || cleanSessionUserOrAgentText(userMessages[0]?.content || "", { maxChars: 120 }) || null,
+      cwd: thread.cwd,
+      updatedAt: normalizeSessionUpdatedAt(thread.updatedAt),
+      forkedFromId: thread.forkedFromId || null,
+      truncated,
+      messages,
+      recentCommands,
+      recentTouchedFiles,
+    };
+  }
+
+  async forkThread() {
+    throw new Error("Direct API profile connections do not support forkThread because their history is local to the in-memory worker.");
+  }
+
+  async unsubscribeThread({ threadId }) {
+    this.threads.delete(threadId);
+    this.activeTurnByThread.delete(threadId);
+    for (const [key, controller] of this.abortByTurn) {
+      if (!key.startsWith(`${threadId}:`)) continue;
+      try {
+        controller.abort();
+      } catch {
+        // ignore
+      }
+      this.abortByTurn.delete(key);
+      this.steerQueueByTurn.delete(key);
+      this.turns.delete(key);
+      this.waiters.delete(key);
+    }
+    for (const key of [...this.turns.keys()]) {
+      if (key.startsWith(`${threadId}:`)) this.turns.delete(key);
+    }
+    return { threadId, released: true };
   }
 
   async startTurn({ threadId, text, cwd, model, effort }) {
@@ -416,6 +541,7 @@ export class DirectApiProfileConnection {
       declinedApprovals: [],
       sessionEvents: [],
       error: null,
+      userText: String(text || ""),
     };
     this.turns.set(key, turn);
     if (this.turns.size > 100) {
@@ -423,6 +549,7 @@ export class DirectApiProfileConnection {
       if (oldestKey && oldestKey !== key) this.turns.delete(oldestKey);
     }
     this.activeTurnByThread.set(threadId, turnId);
+    thr.updatedAt = new Date().toISOString();
     const ac = new AbortController();
     this.abortByTurn.set(key, ac);
     this.steerQueueByTurn.set(key, []);

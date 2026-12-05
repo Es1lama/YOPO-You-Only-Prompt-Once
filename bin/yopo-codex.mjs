@@ -128,6 +128,9 @@ function usage() {
     "Commands:",
     "  supervise <taskId> [--brief '...'] [--model gemini-4-neon-low] [--timeout 5m]",
     "  status [taskId]",
+    "  sessions [--profile <name>] [--cwd <dir>] [--query <keyword>] [--limit 20] [--all]",
+    "  context <threadIdOrTaskId> [--profile <name>] [--max-turns <count>]",
+    "  release <taskId>",
     "  run <taskId> --instruction '...' [--todo T1] [--model ...] [--effort low|medium|high] [--fresh]",
     "  followup <taskId> --question '...' [--timeout 180]",
     "  log <taskId> [--limit 3]",
@@ -153,6 +156,31 @@ async function main() {
     result = runSupervise(taskId, flags);
   } else if (cmd === "status") {
     result = await handleToolCall("warden_task_status", taskId ? { taskId } : {});
+  } else if (cmd === "sessions") {
+    result = await handleToolCall("warden_list_sessions", {
+      profile: flags.profile,
+      cwd: flags.cwd,
+      query: flags.query,
+      limit: flags.limit === undefined ? undefined : Number(String(flags.limit)),
+      includeArchived: Boolean(flags.all),
+    });
+  } else if (cmd === "context") {
+    if (!taskId) throw new Error("context requires <threadIdOrTaskId>");
+    let target = { threadId: taskId };
+    try {
+      loadTask(taskId);
+      target = { taskId };
+    } catch (err) {
+      if (err.message !== `Task not found: ${taskId}`) throw err;
+    }
+    result = await handleToolCall("warden_read_session_context", {
+      ...target,
+      profile: flags.profile,
+      maxTurns: flags["max-turns"] === undefined ? undefined : Number(String(flags["max-turns"])),
+    });
+  } else if (cmd === "release") {
+    if (!taskId) throw new Error("release requires <taskId>");
+    result = await handleToolCall("warden_release_session", { taskId });
   } else if (cmd === "run" || cmd === "dispatch") {
     if (!taskId) throw new Error(`${cmd} requires <taskId>`);
     if (!flags.instruction) throw new Error(`${cmd} requires --instruction`);
@@ -177,6 +205,7 @@ async function main() {
       taskId,
       question: String(flags.question),
       timeoutSec: flags.timeout ? Number(flags.timeout) : undefined,
+      freshThread: Boolean(flags.fresh),
     });
   } else if (cmd === "log") {
     if (!taskId) throw new Error("log requires <taskId>");

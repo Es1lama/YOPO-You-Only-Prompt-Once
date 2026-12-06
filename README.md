@@ -84,18 +84,19 @@ npm test
 
 安装 Codex CLI 后可运行 `node test/host-smoke.mjs`。它用临时配置三次启动真实 Codex。在两个项目中新开聊天，再恢复第一个聊天，验证同一份已保存的接口能自动派工、记录工具执行、退回和复审。两个模型端点均在本机模拟。独立运行可用 `node bin/yo-po.js try`，离线演示可用 `npm run demo`。[独立模式](docs/standalone.md) · [Codex Hooks](https://developers.openai.com/codex/hooks/) · [CC BY-NC 4.0 许可](LICENSE)
 
-## 在 Google Antigravity 中使用（`yopo-warden/` 原生插件版）
+## 在 Google Antigravity 中使用（`yopo-warden/` 插件）
 
-仓库内的 **[`yopo-warden/`](yopo-warden/README.md)** 目录提供 Google Antigravity 原生插件实现（v1.1.0），支持**一句话接管你正在打开/聊到一半的现有 Codex 会话**、物理级 `PreToolUse` 禁读业务源码隔离、轮次结束自动唤醒会话，以及完工自动释放写锁无损切回 Codex 续聊：
+仓库内的 **[`yopo-warden/`](yopo-warden/README.md)** 目录是面向 Google Antigravity 的插件版实现（v1.1.0）：当你和 GPT / Codex 沟通太累时，可以直接让 Antigravity 里的 `codex-warden` 接手现有 Codex 会话继续督促；插件通过 `PreToolUse` 钩子禁止监工直接读取项目源码，每轮执行结束后自动唤醒审查，完工后自动释放会话写锁交还 Codex：
 
 ```sh
-agy plugin install ./yopo-warden
+git clone https://github.com/Es1lama/YOPO-You-Only-Prompt-Once.git
+agy plugin install ./YOPO-You-Only-Prompt-Once/yopo-warden
 ```
 
-安装后直接在 Antigravity 对话框使用统一 `/yopo` 引导技能：
-- **新手体检与扫描可接管会话**：`/yopo 看看我现在有哪些 Codex 会话可以接管`
-- **无缝接管正在打开/已有的 Codex 会话**：`接管我刚才最新的 Codex 会话，别替它看源码，督促它把未完成的逻辑和单测彻底跑通后唤醒我`（未占锁原地 `resume`；桌面端正打开占锁时自动无感 `fork` 继承完整上下文，完工立即释放写锁交还 Codex）
-- **多 Agent 并发协作**：支持单代理多槽位（`slot-1..4`）、`/teamwork` 与原生 `/swarm` 混合协作，附带本地零 Token 可视化总控台（`node ./yopo-warden/bin/yopo-dashboard.mjs start` -> `http://127.0.0.1:18990`）。详见 [`yopo-warden/README.md`](yopo-warden/README.md)。
+安装后直接在 Antigravity 对话框使用 `/yopo` 技能：
+- **查看本机可接管的会话**：`/yopo 看看我现在有哪些 Codex 会话可以接管`
+- **接管已有或正在打开的 Codex 会话**：`接管我刚才最新的 Codex 会话，别替它看源码，督促它把未完成的逻辑和单测跑通后叫我`（原会话未被占用时直接在原会话续写；桌面端正在打开并持有写锁时自动基于完整历史派生 `原标题（续）` 会话，完工立即释放写锁）
+- **多 Agent 协作与本地面板**：支持单代理多账号槽位（`slot-1..4`）、`/teamwork` 与 `/swarm` 并发调用，并提供本地网页总控台（`node ./YOPO-You-Only-Prompt-Once/yopo-warden/bin/yopo-dashboard.mjs start` -> `http://127.0.0.1:18990`）。详见 [`yopo-warden/README.md`](yopo-warden/README.md)。
 
 ## 贡献者
 

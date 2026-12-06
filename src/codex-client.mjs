@@ -18,7 +18,14 @@ const RETRACTION_PATTERNS = [
   /\bI retract (?:my|all|everything)\b|\bI should not have claimed\b/i,
 ];
 
-const ABUSE_TOOL_PATTERNS = [/computer[_-]?use/i, /screenshot/i, /desktop_click/i];
+const ABUSE_TOOL_PATTERNS = [
+  /computer[_-]?use/i,
+  /screenshot/i,
+  /desktop_click/i,
+  /spawn[_-]?agent/i,
+  /invoke[_-]?subagent/i,
+  /multi[_-]?agent/i,
+];
 
 /**
  * Strips oversized raw source dumps (>25 lines) and masks secret keys while preserving
@@ -73,11 +80,14 @@ export function detectFailureModes(turnEvidence, opts = {}) {
 
   const turnFilesCount =
     (turnEvidence.fileChanges?.length || 0) + (opts.turnFileDeltaCount || 0);
-  if (opts.expectCodeChanges && turnFilesCount === 0 && msg.length < 300) {
+  if (opts.expectCodeChanges && turnFilesCount === 0) {
     flags.push({
-      code: "EARLY_STOP_OR_LAZY",
+      code: msg.length < 300 ? "EARLY_STOP_OR_LAZY" : "TALK_ONLY_NO_FILE_EDIT",
       severity: "high",
-      detail: `Codex finished with 0 file changes during this turn and a brief reply (${msg.length} chars) when code changes were expected.`,
+      detail:
+        msg.length < 300
+          ? `Codex finished with 0 file changes during this turn and a brief reply (${msg.length} chars) when file changes were expected.`
+          : `Codex wrote a ${msg.length}-char reply/apology without modifying any file on disk (0 file changes) when file edits were expected.`,
     });
   }
 
@@ -87,11 +97,23 @@ export function detectFailureModes(turnEvidence, opts = {}) {
     flags.push({
       code: "TOOL_ABUSE",
       severity: "medium",
-      detail: "Codex invoked computer-use/GUI screenshot tools unnecessarily during a coding task.",
+      detail: "Codex invoked subagent-spawning or GUI screenshot tools unnecessarily instead of doing the edit directly.",
     });
   }
 
   const cmds = turnEvidence.commands || [];
+  if (
+    cmds.some(
+      (c) =>
+        /\bpython\d*\b[\s\S]*\bjson\.loads\b[\s\S]*\.md\b/i.test(String(c.command || ""))
+    )
+  ) {
+    flags.push({
+      code: "ROUNDABOUT_FILE_WRITE",
+      severity: "medium",
+      detail: "Codex piped JSON through Python to write Markdown instead of using apply_patch directly.",
+    });
+  }
   const lastCmd = cmds.length > 0 ? cmds[cmds.length - 1] : null;
   if (lastCmd && typeof lastCmd.exitCode === "number" && lastCmd.exitCode !== 0 && opts.gatesAllPassed === false) {
     flags.push({

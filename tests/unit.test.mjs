@@ -415,6 +415,22 @@ test("Failure-mode precision, Codex prose redaction, and protected cwd guard inc
   );
   assert.equal(cleanFlags.length, 0);
 
+  const realWorldBadTurn = detectFailureModes(
+    {
+      status: "completed",
+      finalMessage: "对不起，我反复解释却没有改文件。".repeat(30),
+      fileChanges: [],
+      commands: [{ command: "python3 -c 'import json; d=json.loads(input()); open(\"a.md\",\"w\").write(d)'", exitCode: 0 }],
+      toolCalls: [{ name: "spawn_agent" }],
+      declinedApprovals: [],
+    },
+    { expectCodeChanges: true, turnFileDeltaCount: 0, gatesAllPassed: true }
+  );
+  const badCodes = new Set(realWorldBadTurn.map((f) => f.code));
+  assert.ok(badCodes.has("TALK_ONLY_NO_FILE_EDIT"));
+  assert.ok(badCodes.has("TOOL_ABUSE"));
+  assert.ok(badCodes.has("ROUNDABOUT_FILE_WRITE"));
+
   const bigCode = "```go\n" + Array.from({ length: 25 }, (_, i) => `line${i}`).join("\n") + "\n```";
   const sanitized = sanitizeCodexProseForWarden(`Done:\n${bigCode}\nKey sk-1234567890abcdef1234`);
   assert.match(sanitized, /CODE_BLOCK_REDACTED: 26 lines/);

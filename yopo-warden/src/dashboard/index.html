@@ -784,7 +784,7 @@
             `;
           }).join("");
       const terminal = ["completed", "blocked", "failed"].includes(task.status);
-      const rawActualMode = task.effectiveTakeoverMode || task.resolvedTakeoverMode || task.takeoverResolution || task.takeoverApplied || (task.forkedFromAdoptedThread ? "fork" : null) || (task.codexThreadId && task.codexThreadId !== task.adoptedFromThreadId ? "fork" : task.adoptedFromThreadId ? "resume" : null);
+      const rawActualMode = task.effectiveTakeoverMode || task.resolvedTakeoverMode || task.takeoverResolution || task.takeoverApplied || (task.forkedFromAdoptedThread ? "fork" : null) || (task.codexThreadId ? (task.codexThreadId !== task.adoptedFromThreadId ? "fork" : "resume") : null);
       const actualMode = rawActualMode === "forked_from_open_session" || rawActualMode === "fork" ? "fork" : rawActualMode === "resumed_in_place" || rawActualMode === "resume" ? "resume" : null;
       const adoptedTitle = task.adoptedFromTitle || task.adoptedFromThreadTitle || task.adoptedThreadTitle || task.adoptThreadTitle || task.adoptedFromThreadId;
       const takeoverHtml = task.adoptedFromThreadId ? `<div class="card"><h3>会话接管信息</h3><div>接管自原会话：${esc(adoptedTitle)} <span class="mono">(${esc(task.adoptedFromThreadId)})</span></div><div>接管策略：${esc(task.takeoverMode || "auto")}</div><div>实际生效：${actualMode === "fork" ? "桌面端占锁，已派生新线程接管" : actualMode === "resume" ? "原会话直接续写" : "等待分配会话"}</div><div>会话锁状态：${task.sessionReleased || terminal ? "已释放可回 Codex 续聊" : "监督中"}</div>${!task.sessionReleased && !terminal ? `<div class="btn-row"><button class="btn warn" onclick="releaseTaskSession('${esc(task.id)}')">🔓 释放会话写锁 · 交还 Codex 手动续聊</button></div>` : ""}</div>` : "";

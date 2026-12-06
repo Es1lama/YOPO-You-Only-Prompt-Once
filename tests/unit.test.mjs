@@ -659,6 +659,98 @@ test("Codex thread APIs list, read paginated history, fork, fall back, and await
   }
 });
 
+test("CodexProfileConnection: archiveThread, stale threadMeta OS flock release on unsubscribeThread, and idle auto-disconnect", async () => {
+  const tmp = path.join(tmpRoot, "codex-flock-cleanup");
+  const repo = path.join(tmp, "repo");
+  const codexHome = path.join(tmp, "codex-home");
+  fs.mkdirSync(repo, { recursive: true });
+  const envKeys = ["YOPO_CODEX_BIN", "YOPO_CODEX_APP_SERVER_ARGS", "YOPO_MOCK_ACQUIRE_FLOCK", "YOPO_MOCK_ARCHIVE_ERROR"];
+  const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  process.env.YOPO_CODEX_BIN = process.execPath;
+  process.env.YOPO_CODEX_APP_SERVER_ARGS = JSON.stringify([mockCodexPath]);
+  process.env.YOPO_MOCK_ACQUIRE_FLOCK = "1";
+
+  let connection;
+  try {
+    const profile = addLocalHomeProfile("thread-flock-unit", codexHome);
+
+    // 1. Unconnected archiveThread is a safe no-op that still cleans local maps
+    connection = new CodexProfileConnection(profile.name, { idleTimeoutMs: 160 });
+    connection.threadMeta.set("stale_offline", { cwd: repo });
+    connection.activeTurnByThread.set("stale_offline", "turn_x");
+    const offlineArchived = await connection.archiveThread({ threadId: "stale_offline" });
+    assert.deepEqual(offlineArchived, { threadId: "stale_offline", archived: false });
+    assert.equal(connection.threadMeta.has("stale_offline"), false);
+    assert.equal(connection.activeTurnByThread.has("stale_offline"), false);
+    assert.equal(connection.proc, null);
+
+    // 2. Open two threads (`thr_1` left stale in threadMeta while `thr_2` becomes active); both hold OS flock!
+    const t1 = await connection.startThread({ cwd: repo });
+    const t2 = await connection.startThread({ cwd: repo });
+    assert.equal(connection.threadMeta.size, 2);
+    assert.equal(isThreadWriterLocked(codexHome, t1.threadId), true, "mock app-server holds OS flock on thr_1");
+    assert.equal(isThreadWriterLocked(codexHome, t2.threadId), true, "mock app-server holds OS flock on thr_2");
+
+    // 3. archiveThread archives `thr_1` on live connection and tolerates errors in bestEffort mode
+    const archRes = await connection.archiveThread({ threadId: t1.threadId, bestEffort: true });
+    assert.deepEqual(archRes, { threadId: t1.threadId, archived: true });
+    assert.equal(connection.threadMeta.has(t1.threadId), false);
+    const activeList = await connection.listThreads({ includeArchived: false });
+    assert.equal(activeList.some((s) => s.id === t1.threadId), false);
+    const allList = await connection.listThreads({ includeArchived: true });
+    assert.equal(allList.find((s) => s.id === t1.threadId)?.archived, true);
+
+    process.env.YOPO_MOCK_ARCHIVE_ERROR = "missing_thr";
+    const bestEffortErr = await connection.archiveThread({ threadId: "missing_thr", bestEffort: true });
+    assert.deepEqual(bestEffortErr, { threadId: "missing_thr", archived: false });
+    await assert.rejects(
+      connection.archiveThread({ threadId: "missing_thr", bestEffort: false }),
+      /thread not found|Archive failed/
+    );
+    delete process.env.YOPO_MOCK_ARCHIVE_ERROR;
+
+    // 4. Inject a leftover stale threadMeta entry (`t3`) and verify `unsubscribeThread(t2)` STILL exits app-server & releases ALL OS flocks!
+    const t3 = await connection.startThread({ cwd: repo });
+    assert.equal(connection.threadMeta.size, 2);
+    assert.equal(isThreadWriterLocked(codexHome, t2.threadId), true);
+    assert.equal(isThreadWriterLocked(codexHome, t3.threadId), true);
+
+    await connection.unsubscribeThread({ threadId: t2.threadId });
+    assert.equal(connection.threadMeta.size, 0, "stale threadMeta must be cleared when no turns are running");
+    assert.equal(connection.activeTurnByThread.size, 0);
+    assert.equal(connection.proc, null, "idle app-server process must exit on unsubscribeThread");
+    // Poll briefly in case OS kernel reaps the child pipe fd asynchronously within a few ms
+    for (let i = 0; i < 20 && (isThreadWriterLocked(codexHome, t1.threadId) || isThreadWriterLocked(codexHome, t2.threadId) || isThreadWriterLocked(codexHome, t3.threadId)); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(isThreadWriterLocked(codexHome, t1.threadId), false, "OS flock on thr_1 must be released");
+    assert.equal(isThreadWriterLocked(codexHome, t2.threadId), false, "OS flock on thr_2 must be released");
+    assert.equal(isThreadWriterLocked(codexHome, t3.threadId), false, "OS flock on leftover thr_3 must be released");
+
+    // 5. Verify post-turn idle timer automatically closes app-server and releases OS flock, and subsequent resume reconnects cleanly!
+    const t4 = await connection.startThread({ cwd: repo });
+    assert.equal(isThreadWriterLocked(codexHome, t4.threadId), true);
+    const turn = await connection.startTurn({ threadId: t4.threadId, text: "Run a quick turn before idle timeout" });
+    const done = await connection.waitForTurn({ threadId: t4.threadId, turnId: turn.turnId, timeoutSec: 10, stallTimeoutSec: 5 });
+    assert.equal(done.status, "completed");
+
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(connection.proc, null, "idle timer must auto-close app-server after turn completion");
+    assert.equal(connection.threadMeta.size, 0);
+    assert.equal(isThreadWriterLocked(codexHome, t4.threadId), false, "OS flock must be released after idle auto-disconnect");
+
+    const resumed = await connection.resumeThread({ threadId: t4.threadId, cwd: repo });
+    assert.equal(resumed.threadId, t4.threadId);
+    assert.ok(connection.proc, "resumeThread automatically reconnects after idle disconnect");
+  } finally {
+    connection?.close();
+    for (const key of envKeys) {
+      if (previousEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = previousEnv[key];
+    }
+  }
+});
+
 test("Local Port Web Dashboard HTTP security: DNS rebinding Host guard & CSRF token enforcement", async () => {
   const port = 43210;
   const dash = createDashboardServer({ port });

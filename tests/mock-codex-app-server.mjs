@@ -12,6 +12,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { spawn } from "node:child_process";
 
 const rl = readline.createInterface({ input: process.stdin });
 let threadCounter = 0;
@@ -22,6 +23,63 @@ const pendingServerReqs = new Map();
 const waitingSteerResolvers = new Map();
 const knownSessions = JSON.parse(process.env.YOPO_MOCK_SESSIONS || "[]");
 const requestLog = process.env.YOPO_MOCK_REQUEST_LOG;
+const flockHolders = new Map();
+
+function cleanupFlocks() {
+  for (const child of flockHolders.values()) {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+  }
+  flockHolders.clear();
+}
+
+process.on("SIGTERM", () => {
+  cleanupFlocks();
+  process.exit(0);
+});
+process.on("SIGINT", () => {
+  cleanupFlocks();
+  process.exit(0);
+});
+process.on("exit", cleanupFlocks);
+rl.on("close", () => {
+  cleanupFlocks();
+  process.exit(0);
+});
+
+async function holdMockWriterLock(threadId) {
+  if (process.env.YOPO_MOCK_ACQUIRE_FLOCK !== "1" || !process.env.CODEX_HOME || !threadId) return;
+  if (flockHolders.has(threadId)) return;
+  const lockDir = path.join(process.env.CODEX_HOME, "thread-writer-locks");
+  fs.mkdirSync(lockDir, { recursive: true });
+  const lockPath = path.join(lockDir, `${threadId}.lock`);
+  if (!fs.existsSync(lockPath)) fs.writeFileSync(lockPath, "");
+  const holder = spawn(
+    "python3",
+    [
+      "-c",
+      "import fcntl, os, sys; fd=os.open(sys.argv[1], os.O_RDWR); fcntl.flock(fd, fcntl.LOCK_EX); print('locked', flush=True); sys.stdin.read()",
+      lockPath,
+    ],
+    { stdio: ["pipe", "pipe", "ignore"] }
+  );
+  flockHolders.set(threadId, holder);
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timed out acquiring mock flock for ${threadId}`)), 3000);
+    holder.stdout.once("data", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    holder.once("exit", (code) => {
+      clearTimeout(timer);
+      flockHolders.delete(threadId);
+      reject(new Error(`Mock flock holder exited early (${code})`));
+    });
+  });
+}
 
 function send(obj) {
   if (obj.method === "item/completed") {
@@ -110,6 +168,7 @@ rl.on("line", async (line) => {
 
   if (msg.method === "thread/start") {
     const threadId = `thr_${++threadCounter}`;
+    await holdMockWriterLock(threadId);
     threads.set(threadId, {
       cwd: msg.params?.cwd || process.cwd(),
       turns: 0,
@@ -121,6 +180,7 @@ rl.on("line", async (line) => {
       history: [],
       forkedFromId: null,
     });
+    await holdMockWriterLock(threadId);
     respond({ thread: { id: threadId } });
     return;
   }
@@ -149,6 +209,7 @@ rl.on("line", async (line) => {
         forkedFromId: null,
       });
     }
+    await holdMockWriterLock(threadId);
     respond({ thread: { id: threadId } });
     return;
   }
@@ -287,6 +348,7 @@ rl.on("line", async (line) => {
       history: structuredClone(source?.history || []),
       forkedFromId: sourceId || null,
     });
+    await holdMockWriterLock(threadId);
     respond({ thread: { id: threadId }, threadId });
     return;
   }
@@ -297,6 +359,24 @@ rl.on("line", async (line) => {
       thread.title = msg.params?.name || null;
       thread.name = msg.params?.name || null;
     }
+    respond({});
+    return;
+  }
+
+  if (msg.method === "thread/archive") {
+    const threadId = msg.params?.threadId;
+    if (threadId === process.env.YOPO_MOCK_ARCHIVE_ERROR) {
+      fail("Archive failed");
+      return;
+    }
+    const thread = threads.get(threadId);
+    const session = knownSessions.find((item) => item.id === threadId);
+    if (!thread && !session) {
+      fail("thread not found", -32004);
+      return;
+    }
+    if (thread) thread.archived = true;
+    if (session) session.archived = true;
     respond({});
     return;
   }

@@ -586,7 +586,7 @@ export class DirectApiProfileConnection {
       const steers = this.steerQueueByTurn.get(key) || [];
       while (steers.length > 0) {
         const s = steers.shift();
-        thr.messages.push({ role: "user", content: `[MID-TURN SUPERVISOR STEER]: ${s}` });
+        thr.messages.push({ role: "user", content: s });
         turn.sessionEvents.push({ ts: new Date().toISOString(), type: "steer", summary: s });
       }
 

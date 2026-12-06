@@ -204,7 +204,7 @@ test("MCP takeover supports resume, auto-fork, explicit fork, fresh start, and h
     assert.equal(adopted.effectiveTakeoverMode, "forked_from_open_session");
     const byTask = await call("read_session_context", { taskId: id });
     assert.equal(byTask.threadId, adopted.codexThreadId);
-    assert.equal(byTask.title, "[YOPO 接管] Open refactor");
+    assert.equal(byTask.title, "Open refactor（续）");
     const log = await call("read_session_log", { taskId: id, limit: 5 });
     const forkEvent = log.sessionLogs.find((entry) => entry.kind === "adopted_session_forked");
     assert.equal(forkEvent?.threadId, adopted.codexThreadId);
@@ -228,7 +228,7 @@ test("MCP takeover supports resume, auto-fork, explicit fork, fresh start, and h
   for (const { params } of forks) {
     assert.equal(params.threadId, sessions.locked.id);
     assert.equal(params.cwd, sessions.locked.cwd);
-    assert.equal(params.newTitle, "[YOPO 接管] Open refactor");
+    assert.equal(params.newTitle, "Open refactor（续）");
     assert.equal(params.approvalPolicy, "never");
     assert.match(params.developerInstructions, /src\/\*\*/);
   }
@@ -451,6 +451,26 @@ test("MCP auto-archives discarded temporary/forked threads on model/profile/fres
     activeSessions.sessions.some((s) => s.threadId === sessions.unlocked.id && s.archived === false),
     "user's adopted session remains active and unarchived in session list"
   );
+
+  // 4. Zero internal scaffolding leakage: turn/start input must NEVER contain `[Todo ...]`, `Avoid repeating:`, `User note:`, or `[YOPO 接管]`
+  await call("task_create", {
+    taskId: "clean-prompt-check",
+    goal: "把实验方案改成直白准确的中文",
+    cwd: primary,
+    todos: ["Internal Todo Label Must Not Leak"],
+  });
+  await call("codex_dispatch", {
+    taskId: "clean-prompt-check",
+    instruction: "请检查每一句话的主谓宾是否准确。",
+  });
+  const lastTurnStart = requests().filter((req) => req.method === "turn/start").at(-1);
+  const sentPrompt = lastTurnStart.params?.input?.[0]?.text || "";
+  assert.equal(sentPrompt, "请检查每一句话的主谓宾是否准确。");
+  assert.doesNotMatch(sentPrompt, /\[Todo|Internal Todo Label|Avoid repeating:|User note:/);
+  assert.deepEqual(lastTurnStart.params?.sandboxPolicy, {
+    type: "workspaceWrite",
+    writableRoots: [primary],
+  });
 });
 
 test("Both CLIs list or release sessions and support task takeover or context", async (t) => {

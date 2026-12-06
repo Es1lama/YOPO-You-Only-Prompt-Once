@@ -47,7 +47,7 @@ node "$YOPO_PLUGIN/bin/yopo-task.mjs" create \
 ## 3. 派发与自动唤醒（Subagent / `/teamwork` / `/swarm`）
 
 - **单模块 / 多模块并行 Subagent**：
-  `invoke_subagent(TypeName="codex-warden", Role="Warden m1", Prompt="完成 taskId <id> 并返回简要结论")` -> 停止调用工具，等待子代理完工自动唤醒（Reactive Wakeup）。
+  `invoke_subagent(TypeName="codex-warden", Role="Warden m1", Prompt="完成 taskId <id>：以第一人称直白准确的中文直接督促 Codex（严禁泄露内部 taskId/T1/门禁指标或写第三人称‘用户’，发现含糊失准用具体例子追问逻辑让其遍历自查），全部达标后释放写锁返回简明结论")` -> 停止调用工具，等待子代理完工自动唤醒（Reactive Wakeup）。
 - **`/teamwork` 混合模式**：
   派 `TypeName="codex-warden"`（或 `Role` 含 `codex-warden`）负责编码督促，派普通 Gemini worker 做跨模块联调复核。
 - **原生 `/swarm` 混合模式**：

@@ -57,7 +57,7 @@ function runSupervise(taskId, flags) {
   const prompt = [
     `[YOPO_WARDEN_SESSION task=${taskId}]`,
     `Supervise pre-created YOPO task '${taskId}' using yopo-warden MCP tools (warden_task_status -> warden_codex_dispatch -> warden_codex_wait -> optional warden_codex_followup / warden_read_session_log / warden_codex_fresh_reset -> warden_todo_verdict -> warden_emit_report).`,
-    `Return a concise factual summary of what Codex changed and verified.${extraBrief}`,
+    `Speak directly to Codex in first/second person using plain, exact words. Never leak internal IDs (taskId, T1/T2), gate regex/byte checks, or third-person 'the user' middleman phrasing into Codex prompts or deliverables; cross-examine vague or imprecise output by questioning its meaning and logic instead of spoon-feeding replacement sentences.${extraBrief}`,
   ].join("\n");
 
   const args = [

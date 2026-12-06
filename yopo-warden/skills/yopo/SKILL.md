@@ -22,11 +22,11 @@ description: Unified YOPO entry & interactive onboarding guide (`/yopo`, "用 yo
    - **姿势 ①：聊累了一句话接管现有 Codex 会话（最常用）**
      直接说：*“接管我刚才那个 `<会话标题关键词 / 最新>` 会话，督促它把 `<目标>` 做完并跑通 `<测试命令>`，别替它看源码”*。
      - 若该会话在 Codex 桌面端已关闭（无写锁）→ **原地 `resume` 续写原会话**；
-     - 若该会话在 Codex 桌面端正打开着（持有 `LOCK_EX` 排他锁）→ **无需关窗口，自动 `fork` 100% 继承原上下文**并标为 `原标题（续）` 继续推进！
+     - 若该会话在 Codex 桌面端正打开着（持有 `LOCK_EX` 排他锁）→ **无需关窗口，自动 `fork` 完整继承原会话历史**并标为 `原标题（续）` 继续推进！
    - **姿势 ②：从零派单或多账号并发（单代理 / `/teamwork` / `/swarm`）**
      直接交代模块目标，后台自动绑定 `default` 或 `slot-1..4` 并发督促 Codex 完成。
-   - **姿势 ③：随时停用、无损切回 Codex 自己聊**
-     每单验收汇报时都会**自动释放会话写锁（`unsubscribe`）**；你无需卸载任何东西，直接回到 Codex 桌面端或 CLI 点开该会话即可无缝接着聊。可选打开本地零 Token 总控台：`node "$YOPO_PLUGIN/bin/yopo-dashboard.mjs" start`（`http://127.0.0.1:18990`）。
+   - **姿势 ③：随时停用、切回 Codex 自己聊**
+     每单验收汇报时都会**自动释放会话写锁（`unsubscribe`）**；你无需卸载任何东西，直接回到 Codex 桌面端或 CLI 点开该会话即可接着聊。可选打开本地网页总控台：`node "$YOPO_PLUGIN/bin/yopo-dashboard.mjs" start`（`http://127.0.0.1:18990`）。
 
 ---
 
@@ -48,7 +48,7 @@ node "$YOPO_PLUGIN/bin/yopo-task.mjs" sessions --limit 10
 node "$YOPO_PLUGIN/bin/yopo-codex.mjs" context "<threadId>"
 ```
 
-### 第 3 步：创建接管任务契约（默认 `--mode auto` 无感处理桌面端写锁）
+### 第 3 步：创建接管任务契约（默认 `--mode auto` 自动按写锁状态选择接管方式）
 ```bash
 node "$YOPO_PLUGIN/bin/yopo-task.mjs" takeover \
   --session "<threadId|latest|标题关键词>" \

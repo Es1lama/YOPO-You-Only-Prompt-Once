@@ -25,7 +25,7 @@ node "$YOPO_PLUGIN/bin/yopo-task.mjs" takeover \
   [--no-charter] \
   --todo "待完成事项"
 
-# 4) 提前或手动释放写锁，无缝交还用户在 Codex 继续手聊
+# 4) 提前或手动释放写锁，交还用户在 Codex 继续手聊
 node "$YOPO_PLUGIN/bin/yopo-task.mjs" release "<taskId>"
 ```
 
@@ -51,4 +51,4 @@ node "$YOPO_PLUGIN/bin/yopo-task.mjs" create \
 - **`/teamwork` 混合模式**：
   派 `TypeName="codex-warden"`（或 `Role` 含 `codex-warden`）负责编码督促，派普通 Gemini worker 做跨模块联调复核。
 - **原生 `/swarm` 混合模式**：
-  `swarm(action="add", name="codex-warden-<模块>", brief="...")`，worker 调用 `node ~/.gemini/config/plugins/yopo-warden/bin/yopo-codex.mjs supervise <taskId>` 启动带 `PreToolUse` 硬隔离的 `codex-warden` 监督闭环。
+  `swarm(action="add", name="codex-warden-<模块>", brief="...")`，worker 调用 `node ~/.gemini/config/plugins/yopo-warden/bin/yopo-codex.mjs supervise <taskId>` 启动带 `PreToolUse` 钩子隔离的 `codex-warden` 监督流程。

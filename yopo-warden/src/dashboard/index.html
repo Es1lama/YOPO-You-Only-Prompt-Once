@@ -191,8 +191,8 @@
 
   <main>
     <details class="card" open>
-      <summary>🚀 新手三步引导：聊累了一键接管 GPT · 挂机验收 · 无损交还 Codex</summary>
-      <p class="muted">① 在下方扫描并点选你正在打开/聊到一半的 Codex 会话（或直接在 Antigravity 对话框说“用 yopo 接管我刚才的会话”）；② Warden 硬性禁读业务源码，等 GPT 每轮结束自动追问验收并唤醒会话；③ 完工自动释放写锁（也可随时点「释放写锁」），切回 Codex 即可在原会话/接管会话无缝接着聊。</p>
+      <summary>🚀 新手三步引导：接管现有 GPT 会话 · 自动督促验收 · 释放写锁交还 Codex</summary>
+      <p class="muted">① 在下方扫描并点选你正在打开或聊到一半的 Codex 会话（或直接在 Antigravity 对话框说“用 yopo 接管我刚才的会话”）；② Warden 禁止直接读项目源码，等 GPT 每轮结束自动追问验收并唤醒会话；③ 完工自动释放写锁（也可随时点「释放写锁」），切回 Codex 打开原会话或派生会话即可接着聊。</p>
     </details>
     <!-- TAB 1: Per-Agent Autonomous Configuration -->
     <section id="tab-agents" class="tab-pane active">
@@ -432,7 +432,7 @@
       try {
         const params = new URLSearchParams({ profile: document.getElementById("takeover-profile").value, query: document.getElementById("session-query").value });
         const data = await api(`/api/codex/sessions?${params}`);
-        document.getElementById("sessions-list").innerHTML = (data.sessions || []).map((s, i) => `<div class="card"><strong>${esc(s.title)}</strong><div class="muted mono">${esc(s.cwd)} · ${esc(s.updatedAt || "")}</div><span class="badge ${s.isBusy ? "readonly" : "normal"}">${s.isBusy ? "🟡 桌面端打开中 · 自动克隆上下文无感接管 (fork)" : "🟢 空闲 · 原地接管 (resume)"}</span><div class="btn-row"><button class="btn" onclick="previewSession(${i})">👁 预览最近对话</button><button class="btn primary" onclick="chooseSession(${i})">⚡ 选此会话接管</button></div></div>`).join("") || `<p class="muted">没有找到会话</p>`;
+        document.getElementById("sessions-list").innerHTML = (data.sessions || []).map((s, i) => `<div class="card"><strong>${esc(s.title)}</strong><div class="muted mono">${esc(s.cwd)} · ${esc(s.updatedAt || "")}</div><span class="badge ${s.isBusy ? "readonly" : "normal"}">${s.isBusy ? "🟡 桌面端打开中 · 派生新线程接管 (fork)" : "🟢 空闲 · 原会话续写 (resume)"}</span><div class="btn-row"><button class="btn" onclick="previewSession(${i})">👁 预览最近对话</button><button class="btn primary" onclick="chooseSession(${i})">⚡ 选此会话接管</button></div></div>`).join("") || `<p class="muted">没有找到会话</p>`;
         window.scannedSessions = data.sessions || [];
       } catch (e) { toast(e.message, true); }
     }

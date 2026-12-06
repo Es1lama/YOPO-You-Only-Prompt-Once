@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * YOPO Warden Stdio MCP Server (v1.0 — Session Log Audit, 4-Part Evidence & Fresh Session Reset)
+ * YOPO Warden Stdio MCP Server (Session Log Audit, Clean Handback & Fresh Session Reset)
  */
 
 import path from "node:path";
@@ -32,6 +32,7 @@ import {
   sanitizeCodexProseForWarden,
 } from "./codex-client.mjs";
 import {
+  cleanSessionUserOrAgentText,
   forkCodexSession,
   isActiveWriterConflictError,
   listCodexSessions,
@@ -151,7 +152,7 @@ const TOOLS = [
   {
     name: "warden_codex_dispatch",
     description:
-      "Claim the active/next Todo item and send a clean, direct coding instruction to Codex.",
+      "Claim the active/next Todo item and send a clean, direct first-person instruction to Codex (sent verbatim without internal Todo/task prefixes; never include Todo IDs, task IDs, gate regex/byte metrics, coined jargon, or third-person 'the user' phrasing).",
     inputSchema: {
       type: "object",
       required: ["taskId", "instruction"],
@@ -404,9 +405,13 @@ async function openTaskThread(task, conn, profile, { freshThread, model, todoId 
       }
     }
     if (task.takeoverMode === "fork" || autoForked) {
+      const baseTitle =
+        task.adoptedFromTitle ||
+        cleanSessionUserOrAgentText(task.goal || "", { maxChars: 60 }) ||
+        "续接会话";
       opened = await forkCodexSession(conn, {
         ...source,
-        newTitle: "[YOPO 接管] " + (task.adoptedFromTitle || task.id),
+        newTitle: task.adoptedFromTitle ? `${baseTitle}（续）` : baseTitle,
       });
       task.effectiveTakeoverMode = "forked_from_open_session";
     } else {
@@ -630,15 +635,14 @@ async function runToolCall(name, args) {
       const humanNotes = consumeHumanNotes(task.id);
       const pitfalls = preview.todo.pitfallsToAvoid || [];
 
-      const sections = [`[Todo ${preview.todo.id}] ${preview.todo.title}`];
-      if (pitfalls.length > 0) {
-        sections.push("", "Avoid repeating:", ...pitfalls.map((p) => `- ${p}`));
-      }
+      const sections = [String(args.instruction || "").trim()];
       if (humanNotes.length > 0) {
-        sections.push("", "User note:", ...humanNotes.map((n) => `- ${n.text}`));
+        sections.push(...humanNotes.map((n) => String(n.text || "").trim()).filter(Boolean));
       }
-      sections.push("", args.instruction);
-      const fullPrompt = sections.join("\n");
+      if (pitfalls.length > 0) {
+        sections.push(...pitfalls.map((p) => String(p || "").trim()).filter(Boolean));
+      }
+      const fullPrompt = sections.filter(Boolean).join("\n\n");
 
       const turn = await conn.startTurn({
         threadId: task.codexThreadId,

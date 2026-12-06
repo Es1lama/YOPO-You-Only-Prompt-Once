@@ -918,7 +918,7 @@ test("Task store persists takeover provenance, release state, ACL allowlist, and
       assert.fail("Used compatibility RPC in place of a connection method");
     },
   };
-  const options = { threadId: "source", cwd, sandbox: "read-only", allowedDirs: [], newTitle: "[YOPO 接管] Session" };
+  const options = { threadId: "source", cwd, sandbox: "read-only", allowedDirs: [], newTitle: "Session（续）" };
   const sessions = await listCodexSessions(conn, { limit: 3, cwd, query: "Session", includeArchived: true });
   assert.equal(sessions[0].threadId, "source");
   const context = await readCodexSessionContext(conn, { threadId: "source", maxTurns: 1, maxChars: 100 });

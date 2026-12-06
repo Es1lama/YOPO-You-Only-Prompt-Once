@@ -442,7 +442,17 @@ export function createDashboardServer({ port = DEFAULT_DASHBOARD_PORT, createPoo
         try { task = loadTask(body.taskId); } catch { return sendJson(res, 404, { ok: false, error: "Task not found" }); }
         if (task.codexThreadId) {
           const pool = createPool();
-          try { const conn = pool.get(task.profile || "default"); if (typeof conn.releaseThread === "function") await conn.releaseThread(task.codexThreadId); else { await conn.ensureConnected(); await conn.request("thread/unsubscribe", { threadId: task.codexThreadId }); } } catch {} finally { pool.closeAll?.(); }
+          try {
+            const conn = pool.get(task.codexThreadProfile || task.profile || "default");
+            if (typeof conn.unsubscribeThread === "function") {
+              await conn.unsubscribeThread({ threadId: task.codexThreadId, bestEffort: true });
+            } else {
+              await conn.ensureConnected();
+              await conn.request("thread/unsubscribe", { threadId: task.codexThreadId });
+            }
+          } catch {} finally {
+            pool.closeAll?.();
+          }
         }
         task.sessionReleased = true; task.activeTurnId = null; saveTask(task);
         return sendJson(res, 200, { ok: true, task });
@@ -461,6 +471,19 @@ export function createDashboardServer({ port = DEFAULT_DASHBOARD_PORT, createPoo
         const body = await readBody(req);
         if (body.switchProfile) getProfile(body.switchProfile);
         const task = loadTask(body.taskId);
+        if (task.codexThreadId) {
+          const pool = createPool();
+          try {
+            const conn = pool.get(task.codexThreadProfile || task.profile || "default");
+            if (task.codexThreadId !== task.adoptedFromThreadId && typeof conn.archiveThread === "function") {
+              await conn.archiveThread({ threadId: task.codexThreadId, bestEffort: true, connectIfNeeded: true });
+            } else if (typeof conn.unsubscribeThread === "function") {
+              await conn.unsubscribeThread({ threadId: task.codexThreadId, bestEffort: true });
+            }
+          } catch {} finally {
+            pool.closeAll?.();
+          }
+        }
         let revertedPaths = [];
         if (body.revertUncommittedInScope && task.allowedDirs?.length > 0) {
           revertedPaths = await revertUncommittedInScope(task.cwd, task.allowedDirs, task.gitBaseline);

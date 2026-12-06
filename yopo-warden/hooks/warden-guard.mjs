@@ -381,7 +381,7 @@ function handleStop(payload) {
           .join(", ");
         return {
           decision: "continue",
-          reason: `YOPO_GAP_LOOP: Task '${task.id}' still has ${remaining.length} unfinished Todo item(s): [${nextTitles}]. Keep driving Codex (or use warden_codex_fresh_reset if Codex's context is polluted/looping) until all Todo items pass with 4-part evidence.`,
+          reason: `YOPO_GAP_LOOP: Task '${task.id}' still has ${remaining.length} unfinished item(s): [${nextTitles}]. Keep driving Codex (or use warden_codex_fresh_reset if Codex's context is looping) until every requirement is genuinely completed, verified by gates, and explained in plain, exact language (never leak Todo/task IDs or gate internals to Codex).`,
         };
       }
     }

@@ -1092,6 +1092,8 @@ export class CodexProfileConnection {
       if (writableRoots.length > 0) {
         params.sandboxPolicy = { type: "workspaceWrite", writableRoots };
       }
+    } else if (sandbox === "workspace-write" && resolvedCwd) {
+      params.sandboxPolicy = { type: "workspaceWrite", writableRoots: [resolvedCwd] };
     }
 
     const res = await this.request("turn/start", params);

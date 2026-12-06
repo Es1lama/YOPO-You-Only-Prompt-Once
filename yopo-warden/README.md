@@ -34,7 +34,7 @@ agy plugin install ./YOPO-You-Only-Prompt-Once/yopo-warden
 可以直接回到 Codex 接着用：
 - **完工自动释放写锁**：`codex-warden` 提交完成报告（`warden_emit_report`）或你执行 `yopo-task release <taskId>` 时，会调用 `thread/unsubscribe` 并退出空闲子进程，释放会话写锁。
 - **回到 Codex 接着聊**：接管期间的对话保存在你原本的 `~/.codex` 会话记录里；督促完成后，回到 Codex 桌面端或 CLI 打开该会话即可继续输入。
-- **随时停用或卸载**：插件运行状态独立存放在 `~/.yopo-warden/`，不改动 `~/.codex/auth.json`；停用或卸载插件不影响本机 Codex。
+- **随时停用或卸载**：任务与权限记录默认存放在 `~/.gemini/cache/yopo-warden/`（多账号目录配置在 `~/.yopo-warden/profiles/`），不改动 `~/.codex/auth.json`；停用或卸载插件不影响本机 Codex。
 
 ---
 

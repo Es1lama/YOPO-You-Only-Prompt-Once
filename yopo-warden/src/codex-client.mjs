@@ -425,7 +425,7 @@ export class CodexProfileConnection {
       const res = await this.request(
         "initialize",
         {
-          clientInfo: { name: "yopo-warden", version: "1.0.0" },
+          clientInfo: { name: "yopo-warden", version: "1.1.0" },
           capabilities: { experimentalApi: true },
         },
         15_000

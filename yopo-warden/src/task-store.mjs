@@ -105,6 +105,7 @@ export function createTask({
     gitBaseline: gitBaseline || null,
     wardenConvId,
     codexThreadId: null,
+    codexThreadProfile: null,
     adoptedFromThreadId: adoptThreadId || null,
     adoptedFromTitle: adoptThreadTitle || null,
     takeoverMode: adoptThreadId ? takeoverMode : null,
@@ -239,16 +240,18 @@ export function resetTaskCodexSession(taskId, { reason = "", pitfallsToAvoid = "
   const task = loadTask(taskId);
   const now = new Date().toISOString();
   const oldThreadId = task.codexThreadId;
+  const oldProfile = task.codexThreadProfile || task.profile;
 
   if (!Array.isArray(task.archivedThreads)) task.archivedThreads = [];
   task.archivedThreads.push({
     threadId: oldThreadId || "pre-dispatch",
-    profile: task.profile,
+    profile: oldProfile,
     archivedAt: now,
     reason: String(reason || "Clean-slate reset due to context rot / thrashing").slice(0, 400),
   });
 
   task.codexThreadId = null;
+  task.codexThreadProfile = null;
   task.adoptedFromThreadId = null;
   task.adoptedFromTitle = null;
   task.takeoverMode = null;

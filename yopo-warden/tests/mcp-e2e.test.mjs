@@ -295,6 +295,164 @@ test("A delivery report records best-effort handback when unsubscribe fails", as
   assert.equal(status.activeTurnId, null);
 });
 
+test("MCP auto-archives discarded temporary/forked threads on model/profile/fresh switches & fresh_reset while never archiving adoptedFromThreadId", async (t) => {
+  const { client, env, sessions, primary, requests } = takeoverFixture(t);
+  const altHome = path.join(os.tmpdir(), `yopo-alt-home-${Date.now()}`);
+  fs.mkdirSync(altHome, { recursive: true });
+  t.after(() => fs.rmSync(altHome, { recursive: true, force: true }));
+  const addAlt = spawnSync(
+    process.execPath,
+    [profilesCliPath, "add-home", "alt-slot", "--home", altHome],
+    { env, encoding: "utf8" }
+  );
+  assert.equal(addAlt.status, 0, addAlt.stderr);
+
+  const call = (name, args) => client.requireTool(`warden_${name}`, args);
+  const archivedIds = () =>
+    requests()
+      .filter((req) => req.method === "thread/archive")
+      .map((req) => req.params?.threadId);
+  const unsubscribedIds = () =>
+    requests()
+      .filter((req) => req.method === "thread/unsubscribe")
+      .map((req) => req.params?.threadId);
+
+  // 1. Brand-new task (adoptedFromThreadId === null): model switch, freshThread dispatch/followup, profile switch, and fresh_reset ALL archive discarded threads
+  await call("task_create", {
+    taskId: "temp-lifecycle",
+    goal: "Exercise temporary thread retirement",
+    cwd: primary,
+    model: "mock-sol",
+    todos: ["Todo 1"],
+  });
+  const d1 = await call("codex_dispatch", { taskId: "temp-lifecycle", instruction: "Initial turn" });
+  const temp1 = d1.threadId;
+
+  // Switch model -> temp1 must be archived
+  const d2 = await call("codex_dispatch", {
+    taskId: "temp-lifecycle",
+    instruction: "Switch model",
+    model: "mock-luna",
+  });
+  const temp2 = d2.threadId;
+  assert.notEqual(temp2, temp1);
+  assert.ok(archivedIds().includes(temp1), "discarded temporary thread on modelChanged must be archived");
+
+  // freshThread on dispatch -> temp2 must be archived
+  const d3 = await call("codex_dispatch", {
+    taskId: "temp-lifecycle",
+    instruction: "Fresh thread on dispatch",
+    freshThread: true,
+  });
+  const temp3 = d3.threadId;
+  assert.notEqual(temp3, temp2);
+  assert.ok(archivedIds().includes(temp2), "discarded temporary thread on dispatch freshThread must be archived");
+
+  // freshThread on followup -> temp3 must be archived
+  await call("codex_followup", {
+    taskId: "temp-lifecycle",
+    question: "Fresh thread on followup?",
+    freshThread: true,
+  });
+  const temp4 = (await call("task_status", { taskId: "temp-lifecycle" })).codexThreadId;
+  assert.notEqual(temp4, temp3);
+  assert.ok(archivedIds().includes(temp3), "discarded temporary thread on followup freshThread must be archived");
+
+  // Switch profile via human note -> temp4 on default profile must be archived
+  process.env.YOPO_WARDEN_STATE_DIR = env.YOPO_WARDEN_STATE_DIR;
+  const { addHumanNoteToTask } = await import("../src/task-store.mjs");
+  addHumanNoteToTask("temp-lifecycle", "Switch slot", { switchProfile: "alt-slot" });
+  const d5 = await call("codex_dispatch", {
+    taskId: "temp-lifecycle",
+    instruction: "Run on alt-slot",
+  });
+  const temp5 = d5.threadId;
+  assert.equal(d5.profile, "alt-slot");
+  assert.ok(archivedIds().includes(temp4), "discarded temporary thread on profileChanged must be archived");
+
+  // fresh_reset -> temp5 on alt-slot must be archived
+  const resetTemp = await call("codex_fresh_reset", {
+    taskId: "temp-lifecycle",
+    reason: "Reset noisy temporary thread",
+  });
+  assert.equal(resetTemp.archivedThreadId, temp5);
+  assert.ok(archivedIds().includes(temp5), "discarded temporary thread on warden_codex_fresh_reset must be archived");
+
+  // 2. Forked takeover (`oldThreadId !== task.adoptedFromThreadId`): discarded fork IS archived, user's source session is NEVER archived
+  await call("task_create", {
+    taskId: "forked-reset",
+    goal: "Take over locked session via fork then reset",
+    adoptThreadId: sessions.locked.id,
+    takeoverMode: "auto",
+  });
+  const forkedDispatch = await call("codex_dispatch", {
+    taskId: "forked-reset",
+    instruction: "Start in forked thread",
+  });
+  const forkedThreadId = forkedDispatch.threadId;
+  assert.notEqual(forkedThreadId, sessions.locked.id);
+  await call("codex_fresh_reset", { taskId: "forked-reset", reason: "Discard fork" });
+  assert.ok(archivedIds().includes(forkedThreadId), "discarded YOPO fork must be archived");
+  assert.equal(archivedIds().includes(sessions.locked.id), false, "user's locked source session must NEVER be archived");
+
+  // 3. Resumed-in-place takeover (`oldThreadId === task.adoptedFromThreadId`): model switch & fresh_reset MUST ONLY unsubscribe and NEVER archive user's session!
+  await call("task_create", {
+    taskId: "adopted-model-switch",
+    goal: "Resume user session in-place then switch model",
+    adoptThreadId: sessions.unlocked.id,
+    takeoverMode: "resume",
+    model: "mock-sol",
+  });
+  const inPlace1 = await call("codex_dispatch", {
+    taskId: "adopted-model-switch",
+    instruction: "Work in user's original thread",
+  });
+  assert.equal(inPlace1.threadId, sessions.unlocked.id);
+
+  const switchedFromAdopted = await call("codex_dispatch", {
+    taskId: "adopted-model-switch",
+    instruction: "Switch model into a new thread without archiving user's session",
+    model: "mock-luna",
+  });
+  const derivedTempId = switchedFromAdopted.threadId;
+  assert.notEqual(derivedTempId, sessions.unlocked.id);
+  assert.ok(unsubscribedIds().includes(sessions.unlocked.id), "user's adopted session must be unsubscribed when switching model");
+  assert.equal(archivedIds().includes(sessions.unlocked.id), false, "user's adopted session must NEVER be archived on model switch");
+
+  // Subsequent model switch on the same task DOES archive the intermediate temporary thread `derivedTempId`, still sparing `sessions.unlocked.id`!
+  await call("codex_dispatch", {
+    taskId: "adopted-model-switch",
+    instruction: "Switch model again",
+    model: "mock-sol",
+  });
+  assert.ok(archivedIds().includes(derivedTempId), "subsequent temporary thread must be archived");
+  assert.equal(archivedIds().includes(sessions.unlocked.id), false, "user's original session remains unarchived");
+
+  // Also verify direct `warden_codex_fresh_reset` on a resumed-in-place adopted session only unsubscribes and NEVER archives it
+  await call("release_session", { taskId: "adopted-model-switch" });
+  await call("task_create", {
+    taskId: "adopted-fresh-reset",
+    goal: "Resume user session in-place then fresh_reset",
+    adoptThreadId: sessions.unlocked.id,
+    takeoverMode: "resume",
+  });
+  assert.equal(
+    (await call("codex_dispatch", { taskId: "adopted-fresh-reset", instruction: "Resume user session" })).threadId,
+    sessions.unlocked.id
+  );
+  const unsubCountBefore = unsubscribedIds().filter((id) => id === sessions.unlocked.id).length;
+  await call("codex_fresh_reset", { taskId: "adopted-fresh-reset", reason: "Start clean without touching user session" });
+  const unsubCountAfter = unsubscribedIds().filter((id) => id === sessions.unlocked.id).length;
+  assert.ok(unsubCountAfter > unsubCountBefore, "fresh_reset on in-place adopted session must unsubscribe it");
+  assert.equal(archivedIds().includes(sessions.unlocked.id), false, "fresh_reset must NEVER archive user's adopted session");
+
+  const activeSessions = await call("list_sessions", { profile: "default", includeArchived: false, limit: 20 });
+  assert.ok(
+    activeSessions.sessions.some((s) => s.threadId === sessions.unlocked.id && s.archived === false),
+    "user's adopted session remains active and unarchived in session list"
+  );
+});
+
 test("Both CLIs list or release sessions and support task takeover or context", async (t) => {
   const { env, client, sessions, primary } = takeoverFixture(t);
   const run = (cli, ...args) => {

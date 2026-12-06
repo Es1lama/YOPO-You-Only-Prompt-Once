@@ -302,7 +302,7 @@ function buildThreadContext({ threadId, payload, turnsPayload, maxTurns, maxChar
 }
 
 export class CodexProfileConnection {
-  constructor(profileName) {
+  constructor(profileName, opts = {}) {
     const p = getProfile(profileName);
     this.profileName = p.name;
     this.profile = p;
@@ -321,6 +321,36 @@ export class CodexProfileConnection {
     this.initialized = false;
     this.initPromise = null;
     this.stderrTail = [];
+    const rawIdleMs = opts.idleTimeoutMs ?? process.env.YOPO_CODEX_IDLE_TIMEOUT_MS;
+    this.idleTimeoutMs =
+      rawIdleMs !== undefined && rawIdleMs !== "" && Number.isFinite(Number(rawIdleMs))
+        ? Number(rawIdleMs)
+        : 60_000;
+    this.idleTimer = null;
+  }
+
+  _clearIdleTimer() {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  _hasRunningTurns() {
+    return [...this.turns.values()].some((t) => t.status === "running");
+  }
+
+  _scheduleIdleDisconnect() {
+    this._clearIdleTimer();
+    if (!this.proc || this.idleTimeoutMs <= 0) return;
+    if (this._hasRunningTurns() || this.pending.size > 0) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (!this.proc) return;
+      if (this._hasRunningTurns() || this.pending.size > 0) return;
+      this.close();
+    }, this.idleTimeoutMs);
+    this.idleTimer.unref?.();
   }
 
   async ensureConnected() {
@@ -388,6 +418,7 @@ export class CodexProfileConnection {
   }
 
   _handleDisconnect(reason) {
+    this._clearIdleTimer();
     this.initialized = false;
     const err = new Error(`codex app-server (${this.profileName}) ${reason}`);
     for (const [, p] of this.pending) {
@@ -446,6 +477,7 @@ export class CodexProfileConnection {
     if (!this.proc?.stdin?.writable) {
       return Promise.reject(new Error(`codex app-server (${this.profileName}) stdin not writable`));
     }
+    this._clearIdleTimer();
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -617,6 +649,7 @@ export class CodexProfileConnection {
     const turnId = params.turnId || params.turn?.id || this.activeTurnByThread.get(threadId) || "";
 
     if (method === "turn/started" && threadId && params.turn?.id) {
+      this._clearIdleTimer();
       this.activeTurnByThread.set(threadId, params.turn.id);
       const t = this._getOrCreateTurn(threadId, params.turn.id);
       this._pushSessionEvent(t, { type: "turn_started", turnId: params.turn.id });
@@ -764,6 +797,7 @@ export class CodexProfileConnection {
         error: turn.error,
       });
       this._wakeWaiters(threadId, turnId, turn);
+      this._scheduleIdleDisconnect();
       return;
     }
 
@@ -906,32 +940,74 @@ export class CodexProfileConnection {
     return { threadId: forkedId, forkedFromThreadId: threadId, raw: res };
   }
 
-  async unsubscribeThread({ threadId, bestEffort = false }) {
+  async archiveThread({ threadId, bestEffort = true, connectIfNeeded = false } = {}) {
+    if (!threadId) {
+      if (bestEffort) return { threadId: null, archived: false };
+      throw new Error("threadId is required");
+    }
+    let archived = false;
     try {
+      if (!this.initialized && connectIfNeeded) {
+        await this.ensureConnected();
+      }
       if (this.initialized) {
-        await this.request("thread/unsubscribe", { threadId });
+        await this.request("thread/archive", { threadId });
+        archived = true;
       }
     } catch (err) {
       if (!bestEffort) throw err;
     } finally {
       this.threadMeta.delete(threadId);
       this.activeTurnByThread.delete(threadId);
+      for (const turn of this.turns.values()) {
+        if (turn.threadId === threadId && turn.status === "running") {
+          turn.status = "interrupted";
+        }
+      }
+    }
+    this._scheduleIdleDisconnect();
+    return { threadId, archived };
+  }
+
+  async unsubscribeThread({ threadId, bestEffort = false } = {}) {
+    try {
+      if (this.initialized && threadId) {
+        await this.request("thread/unsubscribe", { threadId });
+      }
+    } catch (err) {
+      if (!bestEffort) throw err;
+    } finally {
+      if (threadId) {
+        this.threadMeta.delete(threadId);
+        this.activeTurnByThread.delete(threadId);
+        for (const turn of this.turns.values()) {
+          if (turn.threadId === threadId && turn.status === "running") {
+            turn.status = "interrupted";
+          }
+        }
+      }
     }
 
     // Real Codex 0.173+ keeps OS flock (`thread-writer-locks/<id>.lock`) open on the
-    // app-server process until exit. When no other active threads/turns remain on this
-    // connection, close the idle child process so the OS lock is immediately released
-    // for seamless handback to Codex Desktop / CLI (`ensureConnected()` auto-reconnects).
-    const hasRunningTurns = [...this.turns.values()].some((t) => t.status === "running");
-    if (this.proc && this.threadMeta.size === 0 && !hasRunningTurns) {
+    // app-server process until exit. Even if stale `threadMeta` entries remained from
+    // earlier thread switches/retries, clear metadata and close the idle child process
+    // whenever no turns are actively running so 100% of OS `.lock` descriptors are released
+    // (`ensureConnected()` + `resumeThread` automatically reconnect on next dispatch).
+    const hasRunningTurns = this._hasRunningTurns();
+    if (this.proc && !hasRunningTurns) {
+      this.threadMeta.clear();
+      this.activeTurnByThread.clear();
       const proc = this.proc;
       const exited = new Promise((resolve) => {
         if (proc.exitCode !== null || proc.killed) return resolve();
         proc.once("exit", resolve);
-        setTimeout(resolve, 500);
+        const timer = setTimeout(resolve, 500);
+        timer.unref?.();
       });
       this.close();
       await exited;
+    } else {
+      this._scheduleIdleDisconnect();
     }
 
     return { threadId, released: true };
@@ -1021,6 +1097,7 @@ export class CodexProfileConnection {
     const res = await this.request("turn/start", params);
     const turnId = res?.turn?.id || res?.turnId;
     if (turnId) {
+      this._clearIdleTimer();
       this.activeTurnByThread.set(threadId, turnId);
       const t = this._getOrCreateTurn(threadId, turnId);
       this._pushSessionEvent(t, { type: "prompt_dispatched", summary: text.slice(0, 600) });
@@ -1127,6 +1204,14 @@ export class CodexProfileConnection {
   }
 
   close() {
+    this._clearIdleTimer();
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error(`codex app-server (${this.profileName}) closed`));
+    }
+    this.pending.clear();
+    this.threadMeta.clear();
+    this.activeTurnByThread.clear();
     try {
       this.rl?.close();
     } catch {

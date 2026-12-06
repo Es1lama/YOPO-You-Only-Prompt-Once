@@ -496,6 +496,11 @@ export class DirectApiProfileConnection {
     throw new Error("Direct API profile connections do not support forkThread because their history is local to the in-memory worker.");
   }
 
+  async archiveThread({ threadId } = {}) {
+    await this.unsubscribeThread({ threadId });
+    return { threadId, archived: true };
+  }
+
   async unsubscribeThread({ threadId }) {
     this.threads.delete(threadId);
     this.activeTurnByThread.delete(threadId);

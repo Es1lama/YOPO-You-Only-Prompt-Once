@@ -346,15 +346,54 @@ function sessionOptions(task, model) {
   };
 }
 
+async function retireDiscardedTaskThread(
+  oldProfile,
+  oldThreadId,
+  adoptedFromThreadId,
+  { connectForArchive = false, closeIfIdle = false } = {}
+) {
+  if (!oldThreadId) return { retired: false, action: null };
+  try {
+    const oldConn = pool.get(oldProfile);
+    if (oldConn.profile?.kind === "direct_api") {
+      await oldConn.unsubscribeThread?.({ threadId: oldThreadId, bestEffort: true });
+      return { retired: true, action: "unsubscribed" };
+    }
+    if (oldThreadId !== adoptedFromThreadId) {
+      const wasInitialized = Boolean(oldConn.initialized);
+      if (typeof oldConn.archiveThread === "function") {
+        await oldConn.archiveThread({
+          threadId: oldThreadId,
+          bestEffort: true,
+          connectIfNeeded: connectForArchive,
+        });
+      }
+      if ((closeIfIdle || !wasInitialized) && oldConn.proc && !oldConn._hasRunningTurns?.()) {
+        await oldConn.unsubscribeThread?.({ threadId: null, bestEffort: true });
+      }
+      return { retired: true, action: "archived" };
+    }
+    if (typeof oldConn.unsubscribeThread === "function") {
+      await oldConn.unsubscribeThread({ threadId: oldThreadId, bestEffort: true });
+    }
+    return { retired: true, action: "unsubscribed" };
+  } catch {
+    return { retired: false, action: null };
+  }
+}
+
 async function openTaskThread(task, conn, profile, { freshThread, model, todoId } = {}) {
   const options = sessionOptions(task, model);
-  const profileChanged = Boolean(task.codexThreadId && profile !== task.profile);
-  const modelChanged = Boolean(task.codexThreadId && model && model !== task.model);
-  const adopt = !task.codexThreadId && task.adoptedFromThreadId && !freshThread;
+  const oldThreadId = task.codexThreadId || null;
+  const oldProfile = task.codexThreadProfile || task.profile;
+  const adoptedFromThreadId = task.adoptedFromThreadId || null;
+  const profileChanged = Boolean(oldThreadId && profile !== oldProfile);
+  const modelChanged = Boolean(oldThreadId && model && model !== task.model);
+  const adopt = !oldThreadId && adoptedFromThreadId && !freshThread;
   let autoForked = false;
 
   if (adopt) {
-    const source = { ...options, threadId: task.adoptedFromThreadId };
+    const source = { ...options, threadId: adoptedFromThreadId };
     let opened;
     if (task.takeoverMode !== "fork") {
       try {
@@ -375,17 +414,39 @@ async function openTaskThread(task, conn, profile, { freshThread, model, todoId 
     }
     if (!opened?.threadId) throw new Error("Codex takeover did not return a thread ID");
     task.codexThreadId = opened.threadId;
-  } else if (!task.codexThreadId || freshThread || profileChanged || modelChanged) {
+  } else if (!oldThreadId || freshThread || profileChanged || modelChanged) {
+    if (oldThreadId && task.activeTurnId) {
+      const oldConn = pool.get(oldProfile);
+      const oldTurn = oldConn.turns?.get(`${oldThreadId}:${task.activeTurnId}`);
+      if (oldTurn?.status === "running") {
+        try {
+          await oldConn.interruptTurn({ threadId: oldThreadId, turnId: task.activeTurnId });
+        } catch {
+          // ignore if already finished
+        }
+      }
+    }
+    if (oldThreadId && oldThreadId === adoptedFromThreadId) {
+      await retireDiscardedTaskThread(oldProfile, oldThreadId, adoptedFromThreadId);
+    }
     const started = await conn.startThread(options);
-    if (profileChanged || modelChanged) {
+    if (oldThreadId && oldThreadId !== adoptedFromThreadId) {
+      await retireDiscardedTaskThread(oldProfile, oldThreadId, adoptedFromThreadId, {
+        connectForArchive: profileChanged,
+        closeIfIdle: profileChanged,
+      });
+    }
+    if (oldThreadId && (freshThread || profileChanged || modelChanged)) {
       task.archivedThreads ??= [];
       task.archivedThreads.push({
-        threadId: task.codexThreadId,
-        profile: task.profile,
+        threadId: oldThreadId,
+        profile: oldProfile,
         archivedAt: new Date().toISOString(),
         reason: profileChanged
-          ? `Profile switched from '${task.profile}' to '${profile}'`
-          : `Model switched from '${task.model}' to '${model}'`,
+          ? `Profile switched from '${oldProfile}' to '${profile}'`
+          : modelChanged
+          ? `Model switched from '${task.model}' to '${model}'`
+          : "Fresh session requested on dispatch/followup",
       });
     }
     task.codexThreadId = started.threadId;
@@ -395,13 +456,15 @@ async function openTaskThread(task, conn, profile, { freshThread, model, todoId 
       const resumed = await conn.resumeThread({ ...options, threadId: task.codexThreadId });
       if (resumed?.threadId && resumed.threadId !== task.codexThreadId) {
         task.codexThreadId = resumed.threadId;
-        saveTask(task);
       }
+      task.codexThreadProfile = profile;
+      saveTask(task);
     }
     return;
   }
 
   task.profile = profile;
+  task.codexThreadProfile = profile;
   if (model) task.model = model;
   saveTask(task);
   if (autoForked) {
@@ -410,22 +473,26 @@ async function openTaskThread(task, conn, profile, { freshThread, model, todoId 
       todoId,
       profile,
       threadId: task.codexThreadId,
-      reason: `Active writer on adopted thread ${task.adoptedFromThreadId}`,
+      reason: `Active writer on adopted thread ${adoptedFromThreadId}`,
     });
   }
 }
 
 async function releaseTaskSession(task, { bestEffort = false } = {}) {
   let confirmed = true;
+  let conn = null;
   try {
     if (task.codexThreadId) {
-      const conn = pool.get(task.profile);
+      conn = pool.get(task.codexThreadProfile || task.profile);
       // Direct API workers have no app-server subscription or persistent writer lock.
       if (conn.profile?.kind !== "direct_api") await unsubscribeCodexSession(conn, task.codexThreadId);
     }
   } catch (err) {
     if (!bestEffort) throw err;
     confirmed = false;
+    if (conn && conn.profile?.kind !== "direct_api") {
+      await conn.unsubscribeThread?.({ threadId: null, bestEffort: true }).catch(() => {});
+    }
   }
   markTaskSessionReleased(task.id);
   if (task.activeTurnId) turnPreFiles.delete(`${task.id}:${task.activeTurnId}`);
@@ -585,6 +652,7 @@ async function runToolCall(name, args) {
 
       const claimed = claimTodoItem(task.id, preview.todo.id);
       claimed.task.codexThreadId = task.codexThreadId;
+      claimed.task.codexThreadProfile = effectiveProfile;
       claimed.task.profile = effectiveProfile;
       claimed.task.activeTurnId = turn.turnId;
       claimed.task.sessionReleased = false;
@@ -614,7 +682,7 @@ async function runToolCall(name, args) {
         if (!task.codexThreadId && !task.adoptedFromThreadId && !args.freshThread) {
           throw new Error(`Task '${task.id}' has no active Codex session to follow up on. Call warden_codex_dispatch first.`);
         }
-        const profile = task.codexThreadId ? task.profile : resolveEffectiveProfileForTask(task);
+        const profile = resolveEffectiveProfileForTask(task);
         const conn = pool.get(profile);
         await openTaskThread(task, conn, profile, { freshThread: args.freshThread, todoId: task.activeTodoId });
         const started = await conn.startTurn({
@@ -827,14 +895,24 @@ async function runToolCall(name, args) {
         );
       }
       const task = loadTask(args.taskId);
+      const oldThreadId = task.codexThreadId || null;
+      const oldProfile = task.codexThreadProfile || task.profile;
+      const adoptedFromThreadId = task.adoptedFromThreadId || null;
+
       // Interrupt running turn if any (using the profile that owns activeTurnId)
-      if (task.codexThreadId && task.activeTurnId) {
+      if (oldThreadId && task.activeTurnId) {
         try {
-          const conn = pool.get(task.profile);
-          await conn.interruptTurn({ threadId: task.codexThreadId, turnId: task.activeTurnId });
+          const conn = pool.get(oldProfile);
+          await conn.interruptTurn({ threadId: oldThreadId, turnId: task.activeTurnId });
         } catch {
           // ignore if already finished
         }
+      }
+
+      if (oldThreadId) {
+        await retireDiscardedTaskThread(oldProfile, oldThreadId, adoptedFromThreadId, {
+          connectForArchive: true,
+        });
       }
 
       const shouldRevert = Boolean(args.revertUncommittedInScope ?? args.revertUncommitted);

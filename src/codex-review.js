@@ -156,8 +156,10 @@ function runProcess(launch, args, env, cwd, prompt, timeoutMs, signal) {
       if (failure) return reject(failure);
       if (code !== 0) return reject(Error('Codex review process failed.'));
       if (phase !== 'done' || answer === undefined) return reject(Error('Codex review returned an incomplete result.'));
+      const source = answer.trim();
+      const fence = source.match(/^\x60{3}(?:json)?\s*\r?\n([\s\S]*?)\r?\n\x60{3}$/i);
       let result;
-      try { result = JSON.parse(answer); } catch { /* The shape check below handles invalid JSON. */ }
+      try { result = JSON.parse(fence ? fence[1] : source); } catch { /* The shape check below handles invalid JSON. */ }
       if (result === null || typeof result !== 'object' || Array.isArray(result)) {
         return reject(Error('Codex review did not return a JSON object.'));
       }

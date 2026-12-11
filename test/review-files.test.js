@@ -56,6 +56,13 @@ test('review files read actual named, attached and changed contents without scan
   assert.equal(outsideChat.files.length,0);
   const attachedChat=await readReviewFiles({cwd,attachments:[outside]});
   assert.equal(attachedChat.files[0].text,'attached note');
+  if (process.platform!=='win32') {
+    const symlink=path.join(root,'alias.txt');
+    await fs.symlink(outside,symlink);
+    const viaLink=await readReviewFiles({cwd,selectedFiles:[symlink]});
+    assert.deepEqual(viaLink.files,[]);
+    assert.match(viaLink.omitted[0].reason,/文件链接/);
+  }
 });
 
 test('binary attachments stay separate from text and missing/large files have truthful status',async t=>{

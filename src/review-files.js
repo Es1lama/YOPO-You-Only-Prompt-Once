@@ -55,7 +55,8 @@ async function documentText(ext,data,signal) {
     args=['-enc','UTF-8',input,'-'];
   } else {
     if (process.platform!=='win32') throw Error('本机缺少 Word 正文读取器');
-    cmd=path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
+    const systemRoot=process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+    cmd=path.join(systemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
     args=['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(docxReader,'utf16le').toString('base64')];
   }
   try {
@@ -82,8 +83,7 @@ async function documentText(ext,data,signal) {
     });
   } finally {
     if (tempPdf) {
-      await fs.rm(path.join(tempPdf,'source.pdf'),{force:true});
-      await fs.rmdir(tempPdf);
+      await fs.rm(tempPdf,{recursive:true,force:true,maxRetries:3}).catch(()=>{});
     }
   }
 }
@@ -99,6 +99,10 @@ function decodeText(bytes) {
 
 async function matchesSelectedPath(selected,real) {
   if (path.relative(selected,real)==='') return true;
+  if (process.platform==='darwin' && /^\/(?:var|tmp)(?:\/|$)/.test(selected)) {
+    // macOS exposes /var and /tmp as system symlinks to /private/var and /private/tmp.
+    if (path.relative('/private'+selected,real)==='') return true;
+  }
   if (process.platform!=='win32') return false;
   // realpath expands Windows short names and follows links. Accept a spelling
   // difference only within one directory entry, with no link in the changed path.

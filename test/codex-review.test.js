@@ -128,6 +128,12 @@ test('Codex JSONL nonfatal warnings do not stop a completed review', async () =>
     { verdict: 'pass' });
 });
 
+test('Codex review accepts a JSON object wrapped in a markdown code fence', async () => {
+  const fenced = message('```json\n{"verdict":"pass"}\n```');
+  assert.deepEqual(await runCodexReview(request, fixture(emitRows([...start, fenced, done]))),
+    { verdict: 'pass' });
+});
+
 test('missing completion, malformed output and nonzero exit cannot produce accepted verdicts', async t => {
   const cases = [
     ['missing turn completion', emitRows([...start, pass]), /incomplete/i],

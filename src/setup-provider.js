@@ -3,6 +3,7 @@ import { providerGroups } from './services.js';
 
 const services = providerGroups.flatMap(group=>group.entries);
 const normalize = value => value.trim().normalize('NFKC').toLowerCase().replace(/\s+/g,'');
+const codexOption = 'Codex（已有登录）';
 function presetFor(input) {
   const value=normalize(input);
   return services.find((s,i)=>value===String(i+1) || normalize(s.name)===value || s.aliases.some(a=>normalize(a)===value));
@@ -92,7 +93,8 @@ async function chooseModel(choices, ask, print) {
 }
 
 export async function promptConnection(ask, print=console.log, getModels=availableModels, signal) {
-  print('你的 API Key 是在哪个平台领的？输入编号或平台名，例如「豆包」「Kimi」或「OpenRouter」。');
+  print('选择审查方式。已有本机 Codex 登录可选 C，也可以输入 API 平台的编号或名称。');
+  print('C. '+codexOption+' · GPT-6 Astra / max');
   let number=0;
   for (const group of providerGroups) {
     const entries=group.entries.map(s=>(++number)+'. '+s.name);
@@ -103,8 +105,13 @@ export async function promptConnection(ask, print=console.log, getModels=availab
   print('0. 其他平台 / 自建服务（也可以直接粘贴 API 地址）');
   let service;
   while (!service) {
-    let answer = await ask('输入平台名称、编号或 API 地址（回车退出）：');
-    if (!answer || answer.toLowerCase()==='q') return;
+    let answer = await ask('输入 C、平台名称、编号或 API 地址（回车退出）：');
+    if (!answer) return;
+    const selection = normalize(answer);
+    if (selection==='q') return;
+    if (['c','codex',normalize(codexOption)].includes(selection)) {
+      return {format:'codex',model:'gpt-6-astra',effort:'max'};
+    }
     if (answer==='0') {
       answer=await ask('粘贴服务商给你的 API 地址（Base URL，回车退出）：');
       if (!answer) return;

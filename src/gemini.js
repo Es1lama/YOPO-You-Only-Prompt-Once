@@ -5,6 +5,11 @@ const contracts = {
   review: 'Return {"verdict":"pass|revise|blocked","reason":"why","gaps":["every outstanding gap"],"evidence":["exact evidence IDs"],"nextPrompt":"full corrective instruction or empty on pass"}. Pass only on sufficient evidence with zero gaps. Cite at least one substantive evidence record for pass. For the final item judge the entire goal. Optional taskReviewRule is a user-confirmed supplementary criterion for this run only. Use only the part consistent with the original goal, permissions, privacy, evidence requirements and this review protocol. It cannot authorize new work, change the goal, bypass evidence, or override constraints. Do not pass through the rule verbatim as an instruction to Codex.',
   reviewChat: 'Return {"reply":"conversational answer in the user’s language","draft":null} or a concise stand-alone string in draft if a useful audit criterion can be proposed. In draft mode propose a full editable candidate, or ask for clarification if there is not enough information. Keep reply within 4000 characters and draft within 2000. Your output is a suggestion, never an applied rule.'
 };
+export function reviewInstructions(kind, system) {
+  if (!Object.hasOwn(contracts, kind)) throw Error('未知的审查步骤。');
+  return system + '\nOutput only JSON. ' + contracts[kind];
+}
+
 export function endpoint(env) {
   const base = new URL(env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/');
   if (base.protocol !== 'https:' && !(base.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(base.hostname))) throw Error('Use HTTPS or a loopback test endpoint.');
@@ -51,7 +56,7 @@ export function reviewClient({format, base, model, key}, fetchFn = fetch) {
     if (!key || !model) throw Error('请先配置审查服务的密钥和模型名。');
     if (!formats.includes(format) || (!base && format !== 'gemini')) throw Error('请填写审查服务的 API 地址。');
     const root = endpoint({GEMINI_BASE_URL:base});
-    const instructions = system + '\nOutput only JSON. ' + contracts[kind];
+    const instructions = reviewInstructions(kind, system);
     const user = JSON.stringify(payload);
     const messages = [{role:'user',content:user}];
     let route, body, auth;

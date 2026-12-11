@@ -13,7 +13,8 @@ import { terminal } from './try.js';
 export const eventNames = ['UserPromptSubmit','PostToolUse','Stop','Interrupt'];
 const root = fileURLToPath(new URL('../',import.meta.url));
 const sources = ['package.json','bin/codex-hook.js','src/native.js','src/native-state.js','src/provider.js','src/gemini.js',
-  'src/loop.js','src/evidence.js','src/codex.js','src/storage.js','src/services.js','prompts/reviewer.md'];
+  'src/loop.js','src/evidence.js','src/codex.js','src/codex-review.js','src/antigravity-review.js','src/antigravity-mode.js','src/antigravity-session.js',
+  'src/codex-chats.js','src/review-files.js','src/storage.js','src/services.js','prompts/reviewer.md'];
 const codexDir = () => process.env.CODEX_HOME || path.join(os.homedir(),'.codex');
 function readHooks(file) {
   if (!fs.existsSync(file)) return { hooks:{} };
@@ -140,7 +141,10 @@ export async function nativeCommand(command, {print=console.log, input=terminal,
   }
   install();
   const status = await hookStatus();
-  if (status.saved) print('已保存审查模型 '+status.saved.model+'（'+status.saved.base+'）。');
+  if (status.saved) {
+    const source = status.saved.format === 'codex' ? '本机 Codex，推理强度 '+status.saved.effort : status.saved.base;
+    print('已保存审查模型 '+status.saved.model+'（'+source+'）。');
+  }
   else if (!status.providerConfigured) print('运行 npm start 连接你要用的审查模型。');
   if (status.state==='ready') {
     if (status.providerConfigured) print('Codex 已启用自动审查。以后照常打开 Codex，在任何使用这套配置的项目里直接发任务。');

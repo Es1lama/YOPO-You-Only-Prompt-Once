@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { handle } from '../src/native.js';
 import { gemini } from '../src/gemini.js';
 import { install, eventNames } from '../src/install-hooks.js';
-import { storeProvider, reviewer } from '../src/provider.js';
+import { storeProvider, savedProvider, reviewer, verifyAndSaveProvider } from '../src/provider.js';
 
 const event=(kind,id='chat-A',turn='t1',args={})=>({hook_event_name:kind,session_id:id,turn_id:turn,...args});
 function temp(t) {
@@ -19,6 +19,18 @@ function temp(t) {
 const plan={tasks:[{title:'first',acceptance:'verify first'},{title:'second',acceptance:'verify second'}],prompt:'Fully implement the first item.'};
 const pass=id=>({verdict:'pass',reason:'supported by recorded evidence',evidence:[id],gaps:[],nextPrompt:''});
 const gap={verdict:'revise',reason:'two gaps',evidence:[],gaps:['missing check','missing fix'],nextPrompt:'Fix both and rerun.'};
+
+test('Codex login settings persist the exact reviewer and effort without any API credential', async t=>{
+  const home=temp(t);
+  const cfg={format:'codex',model:'gpt-6-astra',effort:'max'};
+  storeProvider(home,{...cfg,key:'unused-fixture'});
+  assert.deepEqual(savedProvider(home),cfg);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home,'provider.json'),'utf8')),cfg);
+  const stop = new AbortController();
+  stop.abort();
+  await assert.rejects(verifyAndSaveProvider(home,cfg,()=>assert.fail('HTTP transport selected'),stop.signal),{name:'AbortError'});
+  assert.deepEqual(savedProvider(home),cfg);
+});
 
 test('any human task automatically uses its own session, revises in that same conversation, then advances',async t=>{
   const home=temp(t),calls=[];

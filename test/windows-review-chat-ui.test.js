@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
-test('Windows native form: Chinese messages, editable draft and explicit Apply emit distinct target-bound frames', {skip:process.platform!=='win32'},()=>{
+test('Windows native form: chat and task selection preserve drafts and limit Apply to an active task', {skip:process.platform!=='win32'},()=>{
   const file=fileURLToPath(new URL('../windows/review-chat.ps1',import.meta.url));
   assert.ok(fs.existsSync(file),'review chat has a real Windows form');
   const fixture=fileURLToPath(new URL('./fixtures/review-chat-ui.ps1',import.meta.url));

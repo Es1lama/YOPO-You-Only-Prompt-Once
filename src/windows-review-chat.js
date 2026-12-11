@@ -3,29 +3,57 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createReviewDesk } from './review-chat.js';
+import { listCodexChats } from './codex-chats.js';
 import { savedProvider, userDir } from './provider.js';
 import { envConnection } from './gemini.js';
 
-function modelLabel(home) {
+function modelInfo(home, desk) {
   try {
+    if (desk.usesAntigravity()) return {model:'Gemini · 官方 Antigravity（ACP）',sharesSelectedChat:true};
     const saved=savedProvider(home), env=envConnection(), cfg=saved || (env.key && env.model ? env : null);
-    if (!cfg) return '尚未配置审查接口';
-    return cfg.model+' · '+(cfg.base?new URL(cfg.base).host:'generativelanguage.googleapis.com');
-  } catch { return '审查接口配置无法读取'; }
+    if (!cfg) return {model:'尚未配置审查接口',sharesSelectedChat:false};
+    const model=cfg.format==='codex' ? cfg.model+' / '+cfg.effort+' · 本机 Codex' :
+      cfg.model+' · '+(cfg.base?new URL(cfg.base).host:'generativelanguage.googleapis.com');
+    return {model,sharesSelectedChat:false};
+  } catch { return {model:'审查接口配置无法读取',sharesSelectedChat:false}; }
 }
 
-export function createReviewChannel({home=userDir(),ask,onDemoReview}={}) {
-  const desk=createReviewDesk({home,ask});
+export function createReviewChannel({home=userDir(),providerHome=home,ask,forceAntigravity=false,antigravityReview,onDemoReview,
+  loadChats=listCodexChats,readChatContext}={}) {
+  const desk=createReviewDesk({home,providerHome,ask,forceAntigravity,antigravityReview,readChatContext});
+  const lifetime=new AbortController();
+  let chats=[], pendingList=null, selectedView;
+  const validateView=view=>{
+    if (view!==selectedView) throw Object.assign(Error('这个窗口选择已经变化。'),{code:'STALE_VIEW'});
+  };
+  async function list() {
+    const result={type:'tasks',...modelInfo(providerHome,desk),demo:!!onDemoReview};
+    if (onDemoReview) return {...result,tasks:desk.list()};
+    try {
+      chats=await loadChats({signal:lifetime.signal});
+    } catch {
+      result.notice='Codex 聊天列表暂时无法更新。请稍后点刷新。';
+    }
+    return {...result,tasks:desk.listChats(chats)};
+  }
   return {
-    close(){desk.select(null);},
+    close(){lifetime.abort();desk.select(null);},
     async request(frame) {
       const {type,target,view}=frame;
       try {
         switch(type) {
-          case 'list': return {type:'tasks',tasks:desk.list(),model:modelLabel(home),demo:!!onDemoReview};
-          case 'select': return {type:'selected',view,...desk.select(target)};
-          case 'message': return {type:'reply',view,...await desk.send(target,frame.text,frame.mode)};
-          case 'apply': return {type:'applied',view,...desk.apply(target,frame.text)};
+          case 'list':
+            pendingList ??= list().finally(()=>{pendingList=null;});
+            return await pendingList;
+          case 'select':
+            selectedView=view;
+            return {type:'selected',view,...desk.select(target)};
+          case 'message':
+            validateView(view);
+            return {type:'reply',view,...await desk.send(target,frame.text,frame.mode,frame.selectedFiles)};
+          case 'apply':
+            validateView(view);
+            return {type:'applied',view,...desk.apply(target,frame.text)};
           case 'demoStop':
             if (onDemoReview) return {type:'demoResult',view,text:await onDemoReview(target)};
             break;
@@ -46,7 +74,8 @@ export async function windowsReviewChat(options={}) {
   // PowerShell 5.1 treats BOM-less -File as ANSI. Load this trusted app script explicitly as UTF-8.
   const runner='. ([ScriptBlock]::Create([IO.File]::ReadAllText($env:YOPO_CHAT_WINDOW_SCRIPT,[Text.Encoding]::UTF8))); Start-ReviewChatWindow';
   const child=spawn(executable,['-NoProfile','-NonInteractive','-STA','-EncodedCommand',Buffer.from(runner,'utf16le').toString('base64')],{
-    env:{...process.env,YOPO_CHAT_WINDOW_SCRIPT:fileURLToPath(new URL('../windows/review-chat.ps1',import.meta.url))},
+    env:{...process.env,YOPO_ACP_DESKTOP_WINDOW:options.forceAntigravity?'1':'0',
+      YOPO_CHAT_WINDOW_SCRIPT:fileURLToPath(new URL('../windows/review-chat.ps1',import.meta.url))},
     // On Windows, libuv's windowsHide can leave even the first WinForms window hidden.
     // Host all console I/O over pipes, but allow the GUI process to show its form.
     windowsHide:false,stdio:['pipe','pipe','pipe']

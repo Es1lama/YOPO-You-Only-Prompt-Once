@@ -878,6 +878,8 @@ test("Task store persists takeover provenance, release state, ACL allowlist, and
   assert.equal(persisted.effectiveTakeoverMode, null);
   assert.equal(persisted.sessionReleased, false);
   assert.throws(() => createTask({ goal: "Invalid mode", cwd, takeoverMode: "unknown" }), /takeoverMode/);
+  assert.equal(createTask({ goal: "Full access", cwd, sandbox: "danger-full-access" }).sandbox, "danger-full-access");
+  assert.throws(() => createTask({ goal: "Invalid sandbox", cwd, sandbox: "full-access" }), /sandbox/);
 
   // Verify isolated warden ACL allows new session MCP tools and unified skills/yopo/SKILL.md
   const wardenReg = registerWarden("warden-session-acl-check", { parentConvId: "p-1" });
@@ -1032,6 +1034,15 @@ test("Dashboard session discovery, context preview, takeover creation and releas
     assert.equal(denied.status, 403);
     const invalid = await post("/api/tasks/create", { goal: "bad mode", cwd, takeoverMode: "invalid" });
     assert.equal(invalid.status, 400);
+    const invalidSandbox = await post("/api/tasks/create", { goal: "bad sandbox", cwd, sandbox: "invalid" });
+    assert.equal(invalidSandbox.status, 400);
+    const fullAccessRes = await post("/api/tasks/create", {
+      goal: "full access",
+      cwd,
+      sandbox: "danger-full-access",
+    });
+    assert.equal(fullAccessRes.status, 200);
+    assert.equal((await fullAccessRes.json()).task.sandbox, "danger-full-access");
     const createdRes = await post("/api/tasks/create", {
       goal: "take over",
       cwd: " ",

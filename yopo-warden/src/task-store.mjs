@@ -11,6 +11,8 @@ import {
 } from "./paths.mjs";
 import { getDefaultProfileName } from "./profile-store.mjs";
 
+export const VALID_SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-access"];
+
 function getTasksDir() {
   return ensureDir(path.join(getStateDir(), "tasks"), 0o700);
 }
@@ -44,6 +46,9 @@ export function createTask({
   const safeCwd = assertSafeTaskCwd(cwd);
   if (!["auto", "resume", "fork"].includes(takeoverMode)) {
     throw new Error("takeoverMode must be auto, resume, or fork");
+  }
+  if (!VALID_SANDBOX_MODES.includes(sandbox)) {
+    throw new Error(`sandbox must be one of ${VALID_SANDBOX_MODES.join(", ")}`);
   }
 
   const id = taskId || `task-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;

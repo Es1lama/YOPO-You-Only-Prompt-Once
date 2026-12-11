@@ -20,6 +20,7 @@ node "$YOPO_PLUGIN/bin/yopo-codex.mjs" context "<threadId>"
 node "$YOPO_PLUGIN/bin/yopo-task.mjs" takeover \
   --session "<threadId|latest|关键词>" \
   --mode auto \
+  [--sandbox workspace-write|danger-full-access] \
   --goal "督促完成的目标" \
   [--gate "npm test"] \
   [--no-charter] \

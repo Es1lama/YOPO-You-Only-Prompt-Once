@@ -471,10 +471,29 @@ test("MCP auto-archives discarded temporary/forked threads on model/profile/fres
     type: "workspaceWrite",
     writableRoots: [primary],
   });
+
+  // 5. danger-full-access stays dangerFullAccess even when allowedDirs is provided
+  const mcpFullAccess = await call("task_create", {
+    taskId: "mcp-full-access-check",
+    goal: "Run remote command cleanly",
+    cwd: primary,
+    sandbox: "danger-full-access",
+    allowedDirs: ["src/**"],
+  });
+  assert.equal(mcpFullAccess.sandbox, "danger-full-access");
+  await call("codex_dispatch", {
+    taskId: "mcp-full-access-check",
+    instruction: "Check remote GPU status.",
+  });
+  const fullThreadStart = requests().filter((req) => req.method === "thread/start").at(-1);
+  assert.equal(fullThreadStart.params?.sandbox, "danger-full-access");
+  const fullTurnStart = requests().filter((req) => req.method === "turn/start").at(-1);
+  assert.deepEqual(fullTurnStart.params?.sandboxPolicy, { type: "dangerFullAccess" });
+  await call("release_session", { taskId: "mcp-full-access-check" });
 });
 
 test("Both CLIs list or release sessions and support task takeover or context", async (t) => {
-  const { env, client, sessions, primary } = takeoverFixture(t);
+  const { env, client, sessions, primary, requests } = takeoverFixture(t);
   const run = (cli, ...args) => {
     const result = spawnSync(process.execPath, [cli, ...args], { env, encoding: "utf8", timeout: 5000 });
     assert.equal(result.status, 0, result.stderr || result.error?.message);
@@ -486,13 +505,15 @@ test("Both CLIs list or release sessions and support task takeover or context", 
     assert.equal(list.sessions.length, 1);
   }
   const takeover = run(taskCliPath, "takeover", "--session", "latest", "--goal", "Resume investigation",
-    "--id", "cli-takeover", "--profile", "default", "--mode", "fork", "--allowed", "src/**",
+    "--id", "cli-takeover", "--profile", "default", "--mode", "fork", "--sandbox", "danger-full-access", "--allowed", "src/**",
     "--gate", "node --version", "--todo", "Verify checksum", "--no-charter");
   assert.equal(takeover.adoptedFromThreadId, sessions.locked.id);
   assert.equal(takeover.cwd, sessions.locked.cwd);
   assert.equal(takeover.takeoverMode, "fork");
+  assert.equal(takeover.sandbox, "danger-full-access");
   const persisted = run(taskCliPath, "status", "cli-takeover");
   assert.equal(persisted.enableCharterChecks, false);
+  assert.equal(persisted.sandbox, "danger-full-access");
   assert.deepEqual(persisted.allowedDirs, ["src/**"]);
   assert.deepEqual(persisted.gateCommands, ["node --version"]);
   assert.equal(persisted.todos[0].title, "Verify checksum");
@@ -509,6 +530,10 @@ test("Both CLIs list or release sessions and support task takeover or context", 
   const resumed = await client.requireTool("warden_codex_dispatch", { taskId: "cli-create", instruction: "Continue" });
   assert.equal(run(taskCliPath, "release", "cli-create").releasedThreadId, resumed.threadId);
   const forked = await client.requireTool("warden_codex_dispatch", { taskId: "cli-takeover", instruction: "Continue" });
+  const forkReq = requests().filter((req) => req.method === "thread/fork").at(-1);
+  assert.equal(forkReq.params?.sandbox, "danger-full-access");
+  const forkTurnReq = requests().filter((req) => req.method === "turn/start").at(-1);
+  assert.deepEqual(forkTurnReq.params?.sandboxPolicy, { type: "dangerFullAccess" });
   assert.equal(run(codexCliPath, "release", "cli-takeover").releasedThreadId, forked.threadId);
   for (const taskId of ["cli-create", "cli-takeover"]) {
     const task = run(taskCliPath, "status", taskId);

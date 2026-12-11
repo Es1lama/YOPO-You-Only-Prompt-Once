@@ -320,6 +320,7 @@
         <label>Goal</label><textarea id="takeover-goal" placeholder="描述监督任务目标"></textarea>
         <label>Working Directory</label><input id="takeover-cwd" placeholder="选择会话后自动填入，也可填写工作区路径" />
         <label>Takeover Mode</label><select id="takeover-mode"><option value="auto">auto（推荐）</option><option value="fork">fork</option><option value="resume">resume</option></select>
+        <label>Sandbox Mode</label><select id="takeover-sandbox"><option value="workspace-write">workspace-write（默认：工作区可写、禁外网）</option><option value="danger-full-access">danger-full-access（完整权限：允许 SSH / 外网 / 跨目录）</option><option value="read-only">read-only（只读）</option></select>
         <label>Gate Command（可选）</label><input id="takeover-gate" placeholder="npm test" />
         <label>Allowed Glob（可选）</label><input id="takeover-allowed" placeholder="src/**" />
         <input id="adopt-thread-id" type="hidden"><input id="adopt-thread-title" type="hidden">
@@ -442,7 +443,7 @@
     function chooseSession(i) { const s = window.scannedSessions[i]; document.getElementById("adopt-thread-id").value = s.threadId; document.getElementById("adopt-thread-title").value = s.title; document.getElementById("takeover-cwd").value = s.cwd; toast("已选择会话"); }
     function clearTakeoverSelection() { document.getElementById("adopt-thread-id").value = ""; document.getElementById("adopt-thread-title").value = ""; }
     async function createTakeoverTask() {
-      try { const task = (await api("/api/tasks/create", { goal: document.getElementById("takeover-goal").value, cwd: document.getElementById("takeover-cwd").value, profile: document.getElementById("takeover-profile").value, takeoverMode: document.getElementById("takeover-mode").value, adoptThreadId: document.getElementById("adopt-thread-id").value || undefined, adoptThreadTitle: document.getElementById("adopt-thread-title").value || undefined, gateCommands: document.getElementById("takeover-gate").value ? [document.getElementById("takeover-gate").value] : [], allowedDirs: document.getElementById("takeover-allowed").value ? [document.getElementById("takeover-allowed").value] : [] })).task; toast("接管任务已创建"); state.selectedTaskId = task.id; await refreshAll(); } catch (e) { toast(e.message, true); }
+      try { const task = (await api("/api/tasks/create", { goal: document.getElementById("takeover-goal").value, cwd: document.getElementById("takeover-cwd").value, profile: document.getElementById("takeover-profile").value, takeoverMode: document.getElementById("takeover-mode").value, sandbox: document.getElementById("takeover-sandbox").value, adoptThreadId: document.getElementById("adopt-thread-id").value || undefined, adoptThreadTitle: document.getElementById("adopt-thread-title").value || undefined, gateCommands: document.getElementById("takeover-gate").value ? [document.getElementById("takeover-gate").value] : [], allowedDirs: document.getElementById("takeover-allowed").value ? [document.getElementById("takeover-allowed").value] : [] })).task; toast("接管任务已创建"); state.selectedTaskId = task.id; await refreshAll(); } catch (e) { toast(e.message, true); }
     }
 
     function renderAgents() {
@@ -793,7 +794,7 @@
         <div class="card">
           <h3><span>任务契约：${esc(task.id)}</span><span class="mono muted">当前会话: ${esc(task.codexThreadId || "（干净待新建）")}</span></h3>
           <div class="muted">目标: ${esc(task.goal)}</div>
-          <div class="muted mono">工作区: ${esc(task.cwd)} | 授权范围: ${esc((task.allowedDirs || []).join(", ") || "全工作区")}</div>
+          <div class="muted mono">工作区: ${esc(task.cwd)} | 授权范围: ${esc((task.allowedDirs || []).join(", ") || "全工作区")} | 沙箱: ${esc(task.sandbox || "workspace-write")}</div>
           ${takeoverHtml}
           <h4 style="margin:12px 0 6px;font-size:13px">Todo 墙串行进度</h4>
           ${todosHtml}

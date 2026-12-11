@@ -29,7 +29,7 @@ Usage:
     --profile <name>          Codex profile (defaults to configured defaultProfile)
     --model <id>              Optional Codex model override
     --effort <level>          Optional reasoning effort (low|medium|high|xhigh|max)
-    --sandbox <mode>          workspace-write (default) | read-only
+    --sandbox <mode>          workspace-write (default) | read-only | danger-full-access
     --allowed <glob>          Allowed dir/glob (repeatable or comma-separated)
     --gate <cmd>              Deterministic verification command (repeatable)
     --todo <title>            Serial Todo item (repeatable)
@@ -173,6 +173,7 @@ async function main() {
           taskId: task.id,
           profile: task.profile,
           cwd: task.cwd,
+          sandbox: task.sandbox,
           adoptedFromThreadId: task.adoptedFromThreadId,
           adoptedFromTitle: task.adoptedFromTitle,
           takeoverMode: task.takeoverMode,

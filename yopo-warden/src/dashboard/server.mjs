@@ -25,6 +25,7 @@ import {
   listTasks,
   loadTask,
   createTask,
+  VALID_SANDBOX_MODES,
   getSiblingScopeContext,
   attachGateReport,
   addHumanNoteToTask,
@@ -392,6 +393,7 @@ export function createDashboardServer({ port = DEFAULT_DASHBOARD_PORT, createPoo
       if (method === "POST" && pathname === "/api/tasks/create") {
         const body = await readBody(req);
         if (body.takeoverMode && !["auto", "resume", "fork"].includes(body.takeoverMode)) return sendJson(res, 400, { ok: false, error: "Invalid takeoverMode" });
+        if (body.sandbox && !VALID_SANDBOX_MODES.includes(body.sandbox)) return sendJson(res, 400, { ok: false, error: "Invalid sandbox" });
         let cwd = String(body.cwd || "").trim();
         let resolvedTitle = null;
         if (!cwd && body.adoptThreadId) {
@@ -417,6 +419,7 @@ export function createDashboardServer({ port = DEFAULT_DASHBOARD_PORT, createPoo
           profile: body.profile || null,
           model: body.model || null,
           effort: body.effort || null,
+          sandbox: body.sandbox || "workspace-write",
           allowedDirs: body.allowedDirs || [],
           gateCommands: body.gateCommands || [],
           todos: body.todos || [],

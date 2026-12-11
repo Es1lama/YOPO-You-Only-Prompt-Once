@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "yopo-warden": {
+      "command": "node",
+      "args": ["./src/mcp-server.mjs"]
+    }
+  }
+}

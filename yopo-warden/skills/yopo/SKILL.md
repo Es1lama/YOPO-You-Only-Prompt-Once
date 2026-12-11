@@ -61,6 +61,7 @@ node "$YOPO_PLUGIN/bin/yopo-task.mjs" takeover \
 > - `--cwd` 可省略（默认自动继承所选 Codex 会话记录的工作目录）。
 > - 若目标仓库非特定章程仓库（或含 >500 行存量文件），加 `--no-charter` 避免误拦存量行数检查。
 > - `--mode` 取值：`auto`（推荐默认：未锁则原地 `resume`，桌面端占锁则自动 `fork` 完整上下文）、`fork`（强制派生新分支会话）、`resume`（强制原线程续写，遇锁提示先关窗口）。
+> - `--sandbox` 默认 `workspace-write`（仅当前工作区可写、禁外网）；若 Codex 确实需要远端 SSH、出站网络或跨工作区读写权限，可显式传 `--sandbox danger-full-access`。
 
 ### 第 4 步：派发硬隔离 `codex-warden` 异步督促（完工自动唤醒本会话 + 自动释放写锁）
 ```text

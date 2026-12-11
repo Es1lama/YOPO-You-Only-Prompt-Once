@@ -1109,6 +1109,8 @@ export class CodexProfileConnection {
 
     if (sandbox === "read-only") {
       params.sandboxPolicy = { type: "readOnly", networkAccess: false };
+    } else if (sandbox === "danger-full-access") {
+      params.sandboxPolicy = { type: "dangerFullAccess" };
     } else if (resolvedCwd && Array.isArray(allowedDirs) && allowedDirs.length > 0) {
       const writableRoots = deriveWritableRoots(resolvedCwd, allowedDirs);
       if (writableRoots.length > 0) {
